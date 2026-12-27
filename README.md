@@ -4,7 +4,7 @@
 
 ## 下载
 
-前往 [Releases](https://github.com/Hzy028005/qingyue-debug-os/releases/latest) 下载最新版压缩包 `清约调试OS-v1.1.3-win64.zip`，解压后双击 `清约调试 OS.exe` 即可运行，无需安装。
+前往 [Releases](https://github.com/Hzy028005/qingyue-debug-os/releases/latest) 下载最新版压缩包 `QingyueDebugOS-v1.1.3-win64.zip`，解压后双击 `清约调试 OS.exe` 即可运行，无需安装。
 
 > 建议右键「以管理员身份运行」，部分优化与预设写入需要管理员权限。请勿删除程序目录下的 `resources` 文件夹。
 
