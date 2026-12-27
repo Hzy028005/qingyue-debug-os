@@ -362,7 +362,7 @@ const defaultDownloadHeaders = {
   'Accept-Language': 'zh-CN,zh;q=0.9',
   'Referer': 'https://www.nvidia.cn/'
 };
-function downloadOnce(url, destPart, id, redirects = 0, onProgress = sendDownloadProgress, headers = null) {
+function downloadOnce(url, destPart, id, redirects = 0, onProgress = sendDownloadProgress, headers = null, idleTimeoutMs = 45000) {
   return new Promise((resolve, reject) => {
     if (redirects > 6) return reject(new Error('重定向次数过多'));
     let parsedUrl;
@@ -373,7 +373,7 @@ function downloadOnce(url, destPart, id, redirects = 0, onProgress = sendDownloa
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
         res.resume();
         const next = new URL(res.headers.location, parsedUrl).toString();
-        return downloadOnce(next, destPart, id, redirects + 1, onProgress, headers).then(resolve, reject);
+        return downloadOnce(next, destPart, id, redirects + 1, onProgress, headers, idleTimeoutMs).then(resolve, reject);
       }
       if (res.statusCode !== 200) {
         res.resume();
@@ -407,7 +407,7 @@ function downloadOnce(url, destPart, id, redirects = 0, onProgress = sendDownloa
       out.on('error', (err) => { activeDownloads.delete(id); reject(err); });
     });
     req.on('error', (err) => { activeDownloads.delete(id); reject(err); });
-    req.setTimeout(45000, () => req.destroy(new Error('连接超时')));
+    req.setTimeout(idleTimeoutMs, () => req.destroy(new Error('连接超时')));
     activeDownloads.set(id, { req });
   });
 }
@@ -1412,7 +1412,7 @@ function parseUpdateFeed(data) {
   const verMatch = rawVer.match(/\d+(?:\.\d+){1,3}/);
   const version = verMatch ? verMatch[0] : rawVer.replace(/^v/i, '');
   const notes = String(data.notes || data.changelog || data.body || data.description || '').slice(0, 2000);
-  const sha256 = typeof data.sha256 === 'string' ? data.sha256.trim() : '';
+  let sha256 = typeof data.sha256 === 'string' ? data.sha256.trim() : '';
   let releasePage = typeof data.html_url === 'string' ? data.html_url : '';
   if (!releasePage && typeof data.releasePage === 'string') releasePage = data.releasePage;
   let downloadUrl = '';
@@ -1426,6 +1426,8 @@ function parseUpdateFeed(data) {
       downloadUrl = chosen.browser_download_url || chosen.download_url || '';
       assetName = String(chosen.name || '');
       assetSize = Number(chosen.size) || 0;
+      const digest = typeof chosen.digest === 'string' ? chosen.digest.trim() : '';
+      if (/^sha256:[0-9a-f]{64}$/i.test(digest)) sha256 = digest.slice(7);
     }
   }
   if (!downloadUrl) {
@@ -1503,41 +1505,203 @@ function sha256File(file) {
   return h.digest('hex');
 }
 
+function downloadRangeToFile(url, start, end, dest, tracker, headers, timeoutMs, onBytes, redirects = 0) {
+  return new Promise((resolve, reject) => {
+    if (redirects > 6) return reject(new Error('重定向次数过多'));
+    let parsed;
+    try { parsed = new URL(url); } catch (_) { return reject(new Error('下载地址格式无效')); }
+    if (!/^https?:$/.test(parsed.protocol)) return reject(new Error('只支持 http / https 下载'));
+    const mod = parsed.protocol === 'https:' ? https : require('http');
+    const req = mod.get(parsed, {
+      headers: Object.assign({}, headers || {}, { Range: `bytes=${start}-${end}` })
+    }, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        res.resume();
+        return downloadRangeToFile(new URL(res.headers.location, parsed).toString(), start, end, dest, tracker, headers, timeoutMs, onBytes, redirects + 1).then(resolve, reject);
+      }
+      if (res.statusCode !== 206) {
+        res.resume();
+        return reject(new Error('分片下载返回 HTTP ' + res.statusCode));
+      }
+      const expected = end - start + 1;
+      let received = 0;
+      const out = fs.createWriteStream(dest);
+      res.on('data', (chunk) => {
+        received += chunk.length;
+        try { onBytes(chunk.length); } catch (_) {}
+      });
+      res.pipe(out);
+      out.on('finish', () => {
+        out.close(() => {
+          if (received !== expected) return reject(new Error(`分片大小不一致（${received}/${expected}）`));
+          resolve();
+        });
+      });
+      res.on('error', (err) => { out.destroy(); reject(err); });
+      out.on('error', (err) => reject(err));
+    });
+    if (tracker && tracker.reqs) tracker.reqs.add(req);
+    req.on('close', () => { if (tracker && tracker.reqs) tracker.reqs.delete(req); });
+    req.on('error', (err) => reject(err));
+    req.setTimeout(timeoutMs, () => req.destroy(new Error('连接超时')));
+  });
+}
+
+async function downloadMultipart(url, destPart, totalSize, id, tracker, headers, onProgress) {
+  if (!Number.isFinite(totalSize) || totalSize < 1024 * 1024) throw new Error('缺少更新包大小，无法分片下载');
+  const chunkSize = 4 * 1024 * 1024;
+  const concurrency = 8;
+  const tmpDir = destPart + '.parts';
+  try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
+  fs.mkdirSync(tmpDir, { recursive: true });
+  const ranges = [];
+  for (let start = 0; start < totalSize; start += chunkSize) {
+    const end = Math.min(totalSize - 1, start + chunkSize - 1);
+    ranges.push({ index: ranges.length, start, end, file: path.join(tmpDir, `part-${String(ranges.length).padStart(4, '0')}`) });
+  }
+  let received = 0;
+  let lastTick = 0;
+  const report = (force = false) => {
+    const now = Date.now();
+    if (!force && now - lastTick < 200) return;
+    lastTick = now;
+    try {
+      onProgress({ id, status: 'downloading', received: Math.min(received, totalSize), total: totalSize, percent: totalSize ? Math.min(100, (received / totalSize) * 100) : 0 });
+    } catch (_) {}
+  };
+  let nextIndex = 0;
+  let failed = null;
+  const stopAll = () => { for (const r of tracker.reqs) { try { r.destroy(new Error('下载中止')); } catch (_) {} } };
+  const worker = async () => {
+    while (!failed && !tracker.cancelled) {
+      const i = nextIndex++;
+      if (i >= ranges.length) return;
+      const r = ranges[i];
+      let lastErr = null;
+      let done = false;
+      for (let attempt = 0; attempt < 3 && !failed && !tracker.cancelled; attempt++) {
+        let partReceived = 0;
+        try {
+          try { fs.rmSync(r.file, { force: true }); } catch (_) {}
+          await downloadRangeToFile(url, r.start, r.end, r.file, tracker, headers, 20000, (n) => {
+            partReceived += n;
+            received += n;
+            report();
+          });
+          const st = fs.statSync(r.file);
+          if (st.size !== r.end - r.start + 1) throw new Error('分片大小不一致');
+          done = true;
+          break;
+        } catch (e) {
+          received = Math.max(0, received - partReceived);
+          lastErr = e;
+          try { fs.rmSync(r.file, { force: true }); } catch (_) {}
+          if (failed || tracker.cancelled) return;
+          await new Promise(res => setTimeout(res, 400));
+        }
+      }
+      if (done) continue;
+      if (!failed && !tracker.cancelled) {
+        failed = lastErr || new Error('分片下载失败');
+        stopAll();
+      }
+      return;
+    }
+  };
+  try {
+    const workers = [];
+    for (let i = 0; i < Math.min(concurrency, ranges.length); i++) workers.push(worker());
+    await Promise.all(workers);
+    if (tracker.cancelled) throw new Error('已取消');
+    if (failed) throw failed;
+    await new Promise((resolve, reject) => {
+      const out = fs.createWriteStream(destPart);
+      out.on('error', reject);
+      out.on('finish', resolve);
+      let idx = 0;
+      const next = () => {
+        if (idx >= ranges.length) { out.end(); return; }
+        const rs = fs.createReadStream(ranges[idx++].file);
+        rs.on('error', reject);
+        rs.on('end', next);
+        rs.pipe(out, { end: false });
+      };
+      next();
+    });
+    report(true);
+  } finally {
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
+  }
+}
+
 ipcMain.handle('app:downloadUpdate', async (event, payload) => {
-  const { url, fileName, version, sha256 } = payload || {};
+  const { url, fileName, version, sha256, size } = payload || {};
   if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return { ok: false, error: '更新包下载地址无效' };
   const outName = safeUpdateFileName(fileName, version);
   const destDir = app.getPath('downloads');
   const dest = path.join(destDir, outName);
   const part = dest + '.part';
-  try {
-    if (fs.existsSync(part)) fs.unlinkSync(part);
-    sendUpdateProgress({ id: UPDATE_ID, status: 'connecting', received: 0, total: 0, percent: 0, fileName: outName });
-    await downloadOnce(url, part, UPDATE_ID, 0, sendUpdateProgress, {
-      'User-Agent': `QingyueDebugOS/${app.getVersion()} (Windows)`,
-      'Accept': 'application/octet-stream, */*',
-      'Accept-Language': 'zh-CN,zh;q=0.9'
-    });
-    if (!fs.existsSync(part)) throw new Error('没有收到更新文件');
-    const size = fs.statSync(part).size;
-    if (size < 100000) throw new Error('下载的文件太小，可能不是有效的更新包');
-    const fd = fs.openSync(part, 'r');
-    const sig = Buffer.alloc(4);
-    fs.readSync(fd, sig, 0, 4, 0);
-    fs.closeSync(fd);
-    if (sig[0] !== 0x50 || sig[1] !== 0x4B) throw new Error('下载的文件不是有效的 ZIP 压缩包');
-    if (sha256) {
-      const actual = sha256File(part);
-      if (actual.toLowerCase() !== String(sha256).toLowerCase()) throw new Error('更新包 SHA-256 校验失败，文件可能不完整');
+  const totalSize = Number(size) || 0;
+  // GitHub Release 附件会跳转到 release-assets.githubusercontent.com，部分网络环境无法直连；
+  // 直连失败时自动改用可用的 GitHub 加速线路，并用 8 个分片并发下载 + 官方 API 的 SHA-256 校验。
+  const updateHeaders = {
+    'User-Agent': `QingyueDebugOS/${app.getVersion()} (Windows)`,
+    'Accept': 'application/octet-stream, */*',
+    'Accept-Language': 'zh-CN,zh;q=0.9'
+  };
+  const candidates = [{ url, mirror: false }];
+  if (/^https:\/\/github\.com\//i.test(url)) {
+    for (const prefix of ['https://ghproxy.net/', 'https://ghfast.top/', 'https://gh-proxy.com/']) {
+      candidates.push({ url: prefix + url, mirror: true });
     }
-    if (fs.existsSync(dest)) fs.unlinkSync(dest);
-    fs.renameSync(part, dest);
-    sendUpdateProgress({ id: UPDATE_ID, status: 'done', received: size, total: size, percent: 100, fileName: outName });
-    return { ok: true, path: dest, fileName: outName, size };
+  }
+  let lastErr = null;
+  try {
+    for (let i = 0; i < candidates.length; i++) {
+      const cand = candidates[i];
+      try {
+        if (fs.existsSync(part)) fs.unlinkSync(part);
+        activeDownloads.delete(UPDATE_ID);
+        sendUpdateProgress({ id: UPDATE_ID, status: 'connecting', received: 0, total: 0, percent: 0, fileName: outName, attempt: i });
+        if (cand.mirror && totalSize >= 1024 * 1024) {
+          const tracker = { multipart: true, reqs: new Set(), cancelled: false };
+          activeDownloads.set(UPDATE_ID, tracker);
+          try {
+            await downloadMultipart(cand.url, part, totalSize, UPDATE_ID, tracker, updateHeaders, sendUpdateProgress);
+          } finally {
+            if (activeDownloads.get(UPDATE_ID) === tracker) activeDownloads.delete(UPDATE_ID);
+          }
+        } else {
+          await downloadOnce(cand.url, part, UPDATE_ID, 0, sendUpdateProgress, updateHeaders, cand.mirror ? 20000 : 12000);
+        }
+        if (!fs.existsSync(part)) throw new Error('没有收到更新文件');
+        const actualSize = fs.statSync(part).size;
+        if (actualSize < 100000) throw new Error('下载的文件太小，可能不是有效的更新包');
+        if (totalSize >= 1024 * 1024 && actualSize !== totalSize) throw new Error(`更新包大小不一致（${actualSize}/${totalSize}）`);
+        const fd = fs.openSync(part, 'r');
+        const sig = Buffer.alloc(4);
+        fs.readSync(fd, sig, 0, 4, 0);
+        fs.closeSync(fd);
+        if (sig[0] !== 0x50 || sig[1] !== 0x4B) throw new Error('下载的文件不是有效的 ZIP 压缩包');
+        if (sha256) {
+          const actual = sha256File(part);
+          if (actual.toLowerCase() !== String(sha256).toLowerCase()) throw new Error('更新包 SHA-256 校验失败，文件可能不完整');
+        }
+        if (fs.existsSync(dest)) fs.unlinkSync(dest);
+        fs.renameSync(part, dest);
+        sendUpdateProgress({ id: UPDATE_ID, status: 'done', received: actualSize, total: actualSize, percent: 100, fileName: outName });
+        return { ok: true, path: dest, fileName: outName, size: actualSize };
+      } catch (e) {
+        lastErr = e;
+        try { if (fs.existsSync(part)) fs.unlinkSync(part); } catch (_) {}
+        const msg = String((e && e.message) || e || '');
+        if (/已取消|cancel/i.test(msg)) break;
+      }
+    }
+    throw lastErr || new Error('所有下载线路均失败');
   } catch (e) {
     const msg = String((e && e.message) || e || '未知错误');
     const cancelled = /已取消|cancel/i.test(msg);
-    try { if (fs.existsSync(part)) fs.unlinkSync(part); } catch (_) {}
     if (!cancelled) sendUpdateProgress({ id: UPDATE_ID, status: 'error', error: msg });
     return { ok: false, cancelled, error: cancelled ? '已取消下载' : ('下载失败：' + msg) };
   }
@@ -1546,8 +1710,10 @@ ipcMain.handle('app:downloadUpdate', async (event, payload) => {
 ipcMain.handle('app:cancelUpdate', async () => {
   const d = activeDownloads.get(UPDATE_ID);
   if (d) {
+    if (d.multipart) d.cancelled = true;
     try { if (d.req) d.req.destroy(new Error('已取消')); } catch (_) {}
     try { if (d.out) d.out.destroy(); } catch (_) {}
+    try { if (d.reqs) for (const r of d.reqs) r.destroy(new Error('已取消')); } catch (_) {}
     activeDownloads.delete(UPDATE_ID);
   }
   sendUpdateProgress({ id: UPDATE_ID, status: 'cancelled' });

@@ -1523,7 +1523,8 @@
         url: info.downloadUrl,
         fileName: info.assetName || '',
         version: info.latestVersion,
-        sha256: info.sha256 || ''
+        sha256: info.sha256 || '',
+        size: info.assetSize || 0
       });
       if (!dl || !dl.ok) {
         if (dl && dl.cancelled) { toast('已取消下载'); return; }
