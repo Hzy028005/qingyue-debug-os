@@ -1,0 +1,1703 @@
+const { app, BrowserWindow, ipcMain, shell, dialog, Tray, Menu } = require('electron');
+const path = require('path');
+const fs = require('fs');
+const os = require('os');
+const https = require('https');
+const { execFile, execFileSync, spawn } = require('child_process');
+
+let mainWindow = null;
+let tray = null;
+let isQuitting = false;
+const activeDownloads = new Map();
+
+// 应用设置（开机启动 / 托盘 / 更新源）
+const appSettings = { autoStart: false, tray: true, updateUrl: '' };
+function settingsFilePath() { return path.join(app.getPath('userData'), 'settings.json'); }
+function loadAppSettings() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(settingsFilePath(), 'utf8'));
+    if (raw && typeof raw === 'object') {
+      if (typeof raw.autoStart === 'boolean') appSettings.autoStart = raw.autoStart;
+      if (typeof raw.tray === 'boolean') appSettings.tray = raw.tray;
+      if (typeof raw.updateUrl === 'string') appSettings.updateUrl = raw.updateUrl.slice(0, 500);
+    }
+  } catch (_) {}
+}
+function saveAppSettings() {
+  try {
+    fs.mkdirSync(path.dirname(settingsFilePath()), { recursive: true });
+    fs.writeFileSync(settingsFilePath(), JSON.stringify(appSettings, null, 2), 'utf8');
+  } catch (_) {}
+}
+function loginArgs() {
+  return process.defaultApp ? [path.resolve(process.argv[1]), '--minimized'] : ['--minimized'];
+}
+function getAutoStartState() {
+  try { return !!app.getLoginItemSettings({ path: process.execPath, args: loginArgs() }).openAtLogin; }
+  catch (_) { return !!appSettings.autoStart; }
+}
+function applyAutoStart(enabled) {
+  try {
+    app.setLoginItemSettings({ openAtLogin: !!enabled, path: process.execPath, args: loginArgs() });
+    appSettings.autoStart = !!enabled;
+    return true;
+  } catch (_) { return false; }
+}
+
+function showMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) createWindow();
+  if (!mainWindow) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
+function toggleMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) return showMainWindow();
+  if (mainWindow.isVisible() && mainWindow.isFocused()) mainWindow.hide();
+  else showMainWindow();
+}
+function syncTray() {
+  if (appSettings.tray) {
+    if (!tray) {
+      try {
+        tray = new Tray(path.join(__dirname, 'assets', 'icon.ico'));
+        tray.setToolTip('清约调试 OS · 游戏性能调试中心');
+        tray.on('click', () => toggleMainWindow());
+        tray.on('double-click', () => showMainWindow());
+      } catch (_) { tray = null; return; }
+    }
+    tray.setContextMenu(Menu.buildFromTemplate([
+      { label: '显示主界面', click: () => showMainWindow() },
+      { type: 'separator' },
+      { label: '开机启动', type: 'checkbox', checked: getAutoStartState(), click: (item) => {
+        applyAutoStart(item.checked); saveAppSettings(); syncTray();
+      } },
+      { label: '设置…', click: () => { showMainWindow(); if (mainWindow) mainWindow.webContents.send('app:openSettings', {}); } },
+      { label: '检查更新', click: () => { showMainWindow(); if (mainWindow) mainWindow.webContents.send('app:openSettings', { checkUpdate: true }); } },
+      { type: 'separator' },
+      { label: '退出清约调试 OS', click: () => { isQuitting = true; app.quit(); } }
+    ]));
+  } else if (tray) {
+    try { tray.destroy(); } catch (_) {}
+    tray = null;
+  }
+}
+
+function createWindow() {
+  const startHidden = process.argv.includes('--minimized') && appSettings.tray;
+  mainWindow = new BrowserWindow({
+    width: 1240,
+    height: 820,
+    minWidth: 1080,
+    minHeight: 720,
+    frame: false,
+    backgroundColor: '#F3F3F5',
+    icon: fs.existsSync(path.join(__dirname, 'assets', 'icon.ico')) ? path.join(__dirname, 'assets', 'icon.ico') : undefined,
+    show: false,
+    title: '清约调试 OS',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false
+    }
+  });
+  mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
+  mainWindow.once('ready-to-show', () => { if (!startHidden) mainWindow.show(); });
+
+  mainWindow.on('maximize', () => mainWindow.webContents.send('window:state', { maximized: true }));
+  mainWindow.on('unmaximize', () => mainWindow.webContents.send('window:state', { maximized: false }));
+  mainWindow.on('close', (e) => {
+    if (!isQuitting && appSettings.tray) { e.preventDefault(); mainWindow.hide(); }
+  });
+  mainWindow.on('closed', () => { mainWindow = null; });
+}
+
+app.whenReady().then(() => {
+  app.setAppUserModelId('com.qingyue.debugos');
+  loadAppSettings();
+  syncTray();
+  createWindow();
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    else showMainWindow();
+  });
+});
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') app.quit();
+});
+
+// 退出时自动还原屏幕 Gamma，避免滤镜残留
+app.on('before-quit', () => {
+  isQuitting = true;
+  try {
+    const exe = path.join(__dirname, 'resources', 'tools', 'GammaTool.exe');
+    if (fs.existsSync(exe)) execFileSync(exe, ['reset'], { windowsHide: true, timeout: 3000 });
+  } catch (_) {}
+});
+
+// ---------------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------------
+
+function runPS(script, timeout = 60000) {
+  return new Promise((resolve) => {
+    const full = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;\n" + script;
+    const encoded = Buffer.from(full, 'utf16le').toString('base64');
+    execFile('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded], {
+      encoding: 'utf8',
+      maxBuffer: 16 * 1024 * 1024,
+      timeout,
+      windowsHide: true
+    }, (err, stdout, stderr) => {
+      resolve({ ok: !err, code: err ? (err.code || 1) : 0, stdout: stdout || '', stderr: stderr || '' });
+    });
+  });
+}
+
+function parseJsonOutput(res, fallback) {
+  if (res && res.stdout) {
+    const text = res.stdout.trim();
+    try { return JSON.parse(text); } catch (e) { /* ignore */ }
+    const idx = Math.max(text.indexOf('{'), text.indexOf('['));
+    if (idx >= 0) {
+      try { return JSON.parse(text.slice(idx)); } catch (e) { /* ignore */ }
+    }
+  }
+  return fallback;
+}
+
+function resourcePath(...parts) {
+  return path.join(__dirname, 'resources', ...parts);
+}
+
+// ---------------------------------------------------------------------------
+// Driver database  (deliberately different from the archive's 581.80/580.97/591.86)
+// ---------------------------------------------------------------------------
+
+const DRIVER_DB = {
+  rtx50: {
+    label: 'RTX 50 系',
+    version: '596.21',
+    backup: '581.08',
+    tag: '新架构稳定版',
+    note: '50 系口碑最好的新版分支，帧时间平滑、DLSS 4.5 支持完整；三角洲高帧场景优先。',
+    warning: '避坑 595.71、610.88（社区反馈蓝屏 / 闪烁 / 着色器阶段闪退较多）',
+    detailUrl: 'https://www.nvidia.cn/drivers/details/267161/'
+  },
+  rtx40: {
+    label: 'RTX 40 系',
+    version: '595.97',
+    backup: '576.88',
+    tag: 'R595 修复版',
+    note: '40 系适配的 R595 分支后期 WHQL 版本，修复 DLSS FG 稳定性与纹理异常，帧时间平滑，适合三角洲 1080P/2K 高刷。',
+    warning: '避坑 595.71、610.88 与 572.xx 系列（OBS 串流易蓝屏）',
+    detailUrl: 'https://www.nvidia.com/en-us/drivers/details/265874/'
+  },
+  rtx30: {
+    label: 'RTX 30 系',
+    version: '581.08',
+    backup: '576.88',
+    tag: '三角洲推荐',
+    note: '3060 Laptop 实测推荐：581.08 在三角洲行动中驱动开销低、1% Low 更稳，兼容 DLSS 与 Smooth Motion。',
+    warning: '装完驱动后关闭 NVIDIA App 自动更新，避免被推到新版',
+    detailUrl: 'https://www.nvidia.cn/geforce/drivers/details/252937/'
+  },
+  rtx20: {
+    label: 'RTX 20 / GTX 16 系',
+    version: '576.88',
+    backup: '566.36',
+    tag: '低延迟稳定版',
+    note: 'FPS 圈长期推荐的稳定分支，延迟低、帧时间曲线平滑；老卡不必追最新。',
+    warning: '老卡不建议升级到 62x 新驱动，提升小且易掉帧',
+    detailUrl: 'https://www.nvidia.cn/geforce/drivers/'
+  },
+  gtx10: {
+    label: 'GTX 10 系',
+    version: '566.36',
+    backup: '',
+    tag: '养老驱动',
+    note: '网咖大量使用的养老版本，nvlddmkm 报错少、兼容性好，适合 Pascal 长期养老。',
+    warning: '若游戏强制要求新驱动特性，可再考虑 576.88',
+    detailUrl: 'https://www.nvidia.cn/geforce/drivers/'
+  },
+  amd: {
+    label: 'AMD Radeon',
+    version: '官方 WHQL',
+    backup: '',
+    tag: '官方推荐',
+    note: 'RX 6000 / 7000 系列建议前往 AMD 官网下载最新 WHQL 推荐版；A 卡不套用 N 卡版本号。',
+    warning: '安装时勾选“恢复出厂设置”即可实现清洁安装',
+    detailUrl: 'https://www.amd.com/zh-hans/support/download/drivers.html'
+  },
+  intel: {
+    label: 'Intel Arc / 核显',
+    version: '官方最新',
+    backup: '',
+    tag: 'OEM 认证',
+    note: 'Intel Arc 独立显卡使用 Intel 官网驱动；笔记本核显优先使用华硕等 OEM 认证版本。',
+    warning: '核显用户不建议单独追新，保持 OEM 版本最稳',
+    detailUrl: 'https://www.intel.cn/content/www/cn/zh/download-center/home.html'
+  }
+};
+
+function driverDownloadUrls(version, laptop) {
+  if (!/^\d{3}\.\d{2}$/.test(version)) return null;
+  const variant = laptop ? 'notebook' : 'desktop';
+  const file = `${version}-${variant}-win10-win11-64bit-international-dch-whql.exe`;
+  return {
+    file,
+    urls: [
+      `https://cn.download.nvidia.cn/Windows/${version}/${file}`,
+      `https://us.download.nvidia.com/Windows/${version}/${file}`
+    ]
+  };
+}
+
+// ---------------------------------------------------------------------------
+// system info
+// ---------------------------------------------------------------------------
+
+ipcMain.handle('system:getInfo', async () => {
+  const ps = `
+$ErrorActionPreference = 'SilentlyContinue'
+$gpus = @(Get-CimInstance Win32_VideoController | Where-Object {
+  $_.Name -and $_.Name -notmatch 'Microsoft Basic|Remote Display|Citrix|VMware|Parsec|Virtual|Meta '
+} | ForEach-Object {
+  $date = ''
+  if ($_.DriverDate) { try { $date = ([datetime]$_.DriverDate).ToString('yyyy-MM-dd') } catch {} }
+  $vram = 0
+  if ($_.AdapterRAM) { try { $vram = [math]::Round([double]$_.AdapterRAM / 1GB, 1) } catch {} }
+  [PSCustomObject]@{
+    name = [string]$_.Name
+    driverVersion = [string]$_.DriverVersion
+    driverDate = $date
+    vramGb = $vram
+    pnpId = [string]$_.PNPDeviceID
+    status = [string]$_.Status
+    width = [int]$_.CurrentHorizontalResolution
+    height = [int]$_.CurrentVerticalResolution
+    refresh = [int]$_.CurrentRefreshRate
+  }
+})
+$cs = Get-CimInstance Win32_ComputerSystem
+$cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+$os = Get-CimInstance Win32_OperatingSystem
+$bb = Get-CimInstance Win32_BaseBoard | Select-Object -First 1
+$bios = Get-CimInstance Win32_BIOS | Select-Object -First 1
+$biosDate = ''
+if ($bios.ReleaseDate) { try { $biosDate = ([datetime]$bios.ReleaseDate).ToString('yyyy-MM-dd') } catch {} }
+$virt = $false
+try { if ($null -ne $cpu.VirtualizationFirmwareEnabled) { $virt = [bool]$cpu.VirtualizationFirmwareEnabled } } catch {}
+$hyperv = $false
+try { if ($null -ne $cs.HypervisorPresent) { $hyperv = [bool]$cs.HypervisorPresent } } catch {}
+$battery = @(Get-CimInstance Win32_Battery).Count
+$isLaptop = ($cs.PCSystemType -eq 2) -or ($battery -gt 0)
+$principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+$isAdmin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+$primaryGpu = $gpus | Sort-Object { if ($_.name -match 'NVIDIA|AMD|Radeon|Arc') { 0 } else { 1 } } | Select-Object -First 1
+$refresh = 0; $resW = 0; $resH = 0
+if ($primaryGpu) { $refresh = $primaryGpu.refresh; $resW = $primaryGpu.width; $resH = $primaryGpu.height }
+[PSCustomObject]@{
+  gpus = $gpus
+  cpu = ([string]$cpu.Name).Trim()
+  cpuManufacturer = ([string]$cpu.Manufacturer).Trim()
+  cores = [int]$cpu.NumberOfCores
+  threads = [int]$cpu.NumberOfLogicalProcessors
+  cpuMaxClock = [int]$cpu.MaxClockSpeed
+  socket = ([string]$cpu.SocketDesignation).Trim()
+  virtFirmware = [bool]$virt
+  hypervisor = [bool]$hyperv
+  boardVendor = ([string]$bb.Manufacturer).Trim()
+  boardProduct = ([string]$bb.Product).Trim()
+  boardVersion = ([string]$bb.Version).Trim()
+  biosVersion = ([string]$bios.SMBIOSBIOSVersion).Trim()
+  biosDate = $biosDate
+  ramGb = if ($cs.TotalPhysicalMemory) { [math]::Round([double]$cs.TotalPhysicalMemory / 1GB, 1) } else { 0 }
+  os = [string]$os.Caption
+  build = [string]$os.BuildNumber
+  host = [string]$env:COMPUTERNAME
+  isLaptop = [bool]$isLaptop
+  isAdmin = [bool]$isAdmin
+  width = $resW
+  height = $resH
+  refresh = $refresh
+} | ConvertTo-Json -Depth 5 -Compress
+`;
+  const res = await runPS(ps);
+  const info = parseJsonOutput(res, null);
+  if (!info) return { ok: false, error: res.stderr || res.stdout || '无法读取硬件信息' };
+  // nvidia-smi 能读到真实显存容量（WMI AdapterRAM 在 4GB 以上会截断）
+  try {
+    const smi = await new Promise((resolve) => {
+      execFile('nvidia-smi.exe', ['--query-gpu=memory.total', '--format=csv,noheader,nounits'], { timeout: 5000, windowsHide: true }, (err, stdout) => {
+        resolve(err ? null : String(stdout || '').trim());
+      });
+    });
+    if (smi) {
+      const mb = parseFloat(smi.split(/\r?\n/)[0]);
+      if (isFinite(mb) && mb > 0 && info.gpus && info.gpus.length) {
+        const ng = (info.gpus || []).find(g => /NVIDIA/i.test(g.name));
+        if (ng) ng.vramGb = Math.round((mb / 1024) * 10) / 10;
+      }
+    }
+  } catch (_) {}
+  return { ok: true, info, driverDb: DRIVER_DB };
+});
+
+// ---------------------------------------------------------------------------
+// driver download + clean install
+// ---------------------------------------------------------------------------
+
+function sendDownloadProgress(payload) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('driver:progress', payload);
+  }
+}
+
+const defaultDownloadHeaders = {
+  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  'Accept': '*/*',
+  'Accept-Language': 'zh-CN,zh;q=0.9',
+  'Referer': 'https://www.nvidia.cn/'
+};
+function downloadOnce(url, destPart, id, redirects = 0, onProgress = sendDownloadProgress, headers = null) {
+  return new Promise((resolve, reject) => {
+    if (redirects > 6) return reject(new Error('重定向次数过多'));
+    let parsedUrl;
+    try { parsedUrl = new URL(url); } catch (_) { return reject(new Error('下载地址格式无效')); }
+    if (!/^https?:$/.test(parsedUrl.protocol)) return reject(new Error('只支持 http / https 下载'));
+    const mod = parsedUrl.protocol === 'https:' ? https : require('http');
+    const req = mod.get(parsedUrl, { headers: headers || defaultDownloadHeaders }, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        res.resume();
+        const next = new URL(res.headers.location, parsedUrl).toString();
+        return downloadOnce(next, destPart, id, redirects + 1, onProgress, headers).then(resolve, reject);
+      }
+      if (res.statusCode !== 200) {
+        res.resume();
+        return reject(new Error('HTTP ' + res.statusCode));
+      }
+      const total = parseInt(res.headers['content-length'] || '0', 10);
+      let received = 0;
+      let lastTick = 0;
+      const out = fs.createWriteStream(destPart);
+      activeDownloads.set(id, { req, res, out });
+      res.on('data', (chunk) => {
+        received += chunk.length;
+        const now = Date.now();
+        if (now - lastTick > 150 || (total && received >= total)) {
+          lastTick = now;
+          onProgress({
+            id, status: 'downloading', received, total,
+            percent: total ? Math.min(100, (received / total) * 100) : 0
+          });
+        }
+      });
+      res.pipe(out);
+      out.on('finish', () => {
+        out.close(() => {
+          activeDownloads.delete(id);
+          onProgress({ id, status: 'done', received, total, percent: 100 });
+          resolve({ received, total });
+        });
+      });
+      res.on('error', (err) => { activeDownloads.delete(id); reject(err); });
+      out.on('error', (err) => { activeDownloads.delete(id); reject(err); });
+    });
+    req.on('error', (err) => { activeDownloads.delete(id); reject(err); });
+    req.setTimeout(45000, () => req.destroy(new Error('连接超时')));
+    activeDownloads.set(id, { req });
+  });
+}
+
+ipcMain.handle('driver:download', async (event, opts) => {
+  const { id, version, laptop, filename } = opts || {};
+  const built = driverDownloadUrls(version, !!laptop);
+  if (!built) return { ok: false, error: '该推荐项没有自动下载链接，请前往官网' };
+  const fileName = filename || built.file;
+  const dest = path.join(app.getPath('downloads'), fileName);
+  const part = dest + '.part';
+  let lastErr = null;
+  for (const url of built.urls) {
+    try {
+      if (fs.existsSync(part)) fs.unlinkSync(part);
+      sendDownloadProgress({ id, status: 'connecting', received: 0, total: 0, percent: 0 });
+      await downloadOnce(url, part, id);
+      if (fs.existsSync(dest)) fs.unlinkSync(dest);
+      fs.renameSync(part, dest);
+      return { ok: true, path: dest, size: fs.statSync(dest).size };
+    } catch (e) {
+      lastErr = e;
+      try { if (fs.existsSync(part)) fs.unlinkSync(part); } catch (_) {}
+    }
+  }
+  sendDownloadProgress({ id, status: 'error', error: String(lastErr && lastErr.message || lastErr) });
+  return { ok: false, error: '下载失败：' + (lastErr && lastErr.message || '未知错误') + '，可在官网手动下载' };
+});
+
+ipcMain.handle('driver:cancel', async (event, id) => {
+  const d = activeDownloads.get(id);
+  if (d) {
+    try { if (d.req) d.req.destroy(new Error('已取消')); } catch (_) {}
+    try { if (d.out) d.out.destroy(); } catch (_) {}
+    activeDownloads.delete(id);
+  }
+  sendDownloadProgress({ id, status: 'cancelled' });
+  return { ok: true };
+});
+
+ipcMain.handle('driver:pickInstaller', async () => {
+  const result = await dialog.showOpenDialog(mainWindow, {
+    title: '选择 NVIDIA 驱动安装包',
+    properties: ['openFile'],
+    filters: [{ name: 'NVIDIA 安装程序', extensions: ['exe'] }]
+  });
+  if (result.canceled || !result.filePaths.length) return { ok: false, cancelled: true };
+  return { ok: true, path: result.filePaths[0] };
+});
+
+function newestDownloadedDriver() {
+  try {
+    const dir = app.getPath('downloads');
+    const files = fs.readdirSync(dir)
+      .filter(f => /^\d{3}\.\d{2}-(desktop|notebook)-win10-win11-64bit.*\.exe$/i.test(f))
+      .map(f => ({ f, t: fs.statSync(path.join(dir, f)).mtimeMs }))
+      .sort((a, b) => b.t - a.t);
+    if (files.length) return path.join(dir, files[0].f);
+  } catch (_) {}
+  return null;
+}
+
+ipcMain.handle('driver:cleanInstall', async (event, opts) => {
+  let installer = opts && opts.path ? opts.path : newestDownloadedDriver();
+  if (!installer || !fs.existsSync(installer)) {
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: '选择已下载的 NVIDIA 驱动安装程序',
+      properties: ['openFile'],
+      filters: [{ name: 'NVIDIA 安装程序', extensions: ['exe'] }]
+    });
+    if (result.canceled || !result.filePaths.length) return { ok: false, cancelled: true };
+    installer = result.filePaths[0];
+  }
+  const info = parseJsonOutput(await runPS(`
+$ErrorActionPreference='SilentlyContinue'
+Get-CimInstance Win32_VideoController | Where-Object { $_.Name -match 'NVIDIA|AMD|Intel' } | Select-Object name,driverVersion,driverDate | ConvertTo-Json -Compress
+`), []);
+  try {
+    const backupDir = path.join(app.getPath('userData'), 'backups');
+    fs.mkdirSync(backupDir, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    fs.writeFileSync(path.join(backupDir, `driver-before-clean-${stamp}.json`), JSON.stringify({
+      time: new Date().toISOString(), installer, previousDrivers: info
+    }, null, 2), 'utf8');
+  } catch (_) {}
+
+  const escaped = installer.replace(/'/g, "''");
+  const ps = `
+$ErrorActionPreference = 'Stop'
+$exe = '${escaped}'
+$p = Start-Process -FilePath $exe -ArgumentList '-clean' -Verb RunAs -PassThru
+[PSCustomObject]@{ ok = $true; pid = $p.Id; path = $exe } | ConvertTo-Json -Compress
+`;
+  const res = await runPS(ps, 30000);
+  const parsed = parseJsonOutput(res, null);
+  if (parsed && parsed.ok) {
+    return { ok: true, launched: true, path: installer, message: '已以“清洁安装”参数启动驱动安装程序，请按向导完成安装并重启电脑。' };
+  }
+  const msg = (res.stderr || res.stdout || '').trim();
+  return { ok: false, error: /canceled|cancel/i.test(msg) ? '已取消 UAC 提权' : ('启动失败：' + msg) };
+});
+
+ipcMain.handle('tools:launchDdu', async () => {
+  const exe = resourcePath('ddu', 'Display Driver Uninstaller.exe');
+  if (!fs.existsSync(exe)) return { ok: false, error: '未找到 DDU' };
+  const ps = `
+$ErrorActionPreference='Stop'
+Start-Process -FilePath '${exe.replace(/'/g, "''")}' -WorkingDirectory '${path.dirname(exe).replace(/'/g, "''")}' -Verb RunAs
+'{"ok":true}'
+`;
+  const res = await runPS(ps, 30000);
+  const parsed = parseJsonOutput(res, null);
+  if (parsed && parsed.ok) return { ok: true };
+  return { ok: false, error: (res.stderr || res.stdout || '启动 DDU 失败').trim() };
+});
+
+// ---------------------------------------------------------------------------
+// NVIDIA Profile Inspector preset apply
+// ---------------------------------------------------------------------------
+
+const PRESET_FILES = {
+  '20系': '20系.nip',
+  '30系': '30系.nip',
+  '40系': '40系.nip',
+  '50系': '50系.nip',
+  'K模型DLAA': 'K模型DLAA.nip'
+};
+
+ipcMain.handle('npi:applyPreset', async (event, presetKey) => {
+  const fileName = PRESET_FILES[presetKey];
+  if (!fileName) return { ok: false, error: '未知预设：' + presetKey };
+  const src = resourcePath('presets', fileName);
+  const npiDir = resourcePath('npi');
+  const npiExe = path.join(npiDir, 'nvidiaProfileInspector.exe');
+  if (!fs.existsSync(src) || !fs.existsSync(npiExe)) return { ok: false, error: '预设或 Profile Inspector 文件缺失' };
+  const tmpDir = path.join(os.tmpdir(), 'framex-npi');
+  fs.mkdirSync(tmpDir, { recursive: true });
+  const tmpNip = path.join(tmpDir, 'delta_' + Date.now() + '.nip');
+  fs.copyFileSync(src, tmpNip);
+  const outFile = path.join(tmpDir, 'result.json');
+  try { if (fs.existsSync(outFile)) fs.unlinkSync(outFile); } catch (_) {}
+  const ps1Path = path.join(tmpDir, 'apply.ps1');
+  const ps1 = `$ErrorActionPreference='Stop'
+try {
+  $p = Start-Process -FilePath '${npiExe.replace(/'/g, "''")}' -ArgumentList @('-silentImport', '"${tmpNip.replace(/'/g, "''")}"', '-silent') -WorkingDirectory '${npiDir.replace(/'/g, "''")}' -Verb RunAs -Wait -PassThru
+  $r = @{ ok = ($p.ExitCode -eq 0); exitCode = $p.ExitCode; message = '已导入 Delta Force 预设' }
+} catch {
+  $r = @{ ok = $false; error = $_.Exception.Message }
+}
+$r | ConvertTo-Json -Compress | Out-File -FilePath '${outFile.replace(/'/g, "''")}' -Encoding utf8
+`;
+  fs.writeFileSync(ps1Path, '\ufeff' + ps1, 'utf8');
+  const ps = `
+$ErrorActionPreference='Stop'
+try {
+  $p = Start-Process powershell.exe -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','"${ps1Path.replace(/'/g, "''")}"') -Verb RunAs -Wait -PassThru -WindowStyle Hidden
+  '{"ok":true}'
+} catch {
+  [PSCustomObject]@{ ok=$false; error=$_.Exception.Message } | ConvertTo-Json -Compress
+}
+`;
+  const res = await runPS(ps, 90000);
+  if (fs.existsSync(outFile)) {
+    const text = fs.readFileSync(outFile, 'utf8').replace(/^\uFEFF/, '').trim();
+    const parsed = parseJsonOutput({ stdout: text }, null);
+    if (parsed) return parsed;
+  }
+  const errText = (res.stderr || res.stdout || '').trim();
+  if (/cancel/i.test(errText)) return { ok: false, error: '已取消 UAC 提权' };
+  return { ok: false, error: '应用失败：' + errText };
+});
+
+ipcMain.handle('npi:importCustom', async () => {
+  const result = await dialog.showOpenDialog(mainWindow, {
+    title: '选择 NVIDIA Profile Inspector 预设 (.nip)',
+    properties: ['openFile'],
+    filters: [{ name: 'NVIDIA 预设文件', extensions: ['nip'] }]
+  });
+  if (result.canceled || !result.filePaths.length) return { ok: false, cancelled: true };
+  const tmpNip = result.filePaths[0];
+  const npiDir = resourcePath('npi');
+  const npiExe = path.join(npiDir, 'nvidiaProfileInspector.exe');
+  const outFile = path.join(os.tmpdir(), 'framex-npi-custom-result.json');
+  try { if (fs.existsSync(outFile)) fs.unlinkSync(outFile); } catch (_) {}
+  const ps = `
+try {
+  Start-Process -FilePath '${npiExe.replace(/'/g, "''")}' -ArgumentList @('-silentImport', '"${tmpNip.replace(/'/g, "''")}"') -WorkingDirectory '${npiDir.replace(/'/g, "''")}' -Verb RunAs -Wait
+  '{"ok":true,"message":"自定义预设已导入"}'
+} catch {
+  [PSCustomObject]@{ ok=$false; error=$_.Exception.Message } | ConvertTo-Json -Compress
+}
+`;
+  const res = await runPS(ps, 90000);
+  const parsed = parseJsonOutput(res, null);
+  if (parsed) return parsed;
+  return { ok: false, error: (res.stderr || res.stdout || '导入失败').trim() };
+});
+
+// ---------------------------------------------------------------------------
+// Display gamma filter + custom filter presets
+// ---------------------------------------------------------------------------
+
+const FILTER_SHARE_PREFIX = 'QINGYUE-PRESET-V1:';
+const LEGACY_FILTER_SHARE_PREFIX = 'FRAMEX-PRESET-V1:';
+const FILTER_PARAM_RANGES = {
+  brightness: [35, 65, 50], contrast: [35, 65, 50], gamma: [35, 65, 50],
+  saturation: [0, 100, 55], sharpness: [0, 100, 40], temperature: [4500, 8500, 6500]
+};
+
+function clampNum(v, min, max, def) {
+  const n = Number(v);
+  if (!isFinite(n)) return def;
+  return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+function sanitizeFilterParams(p) {
+  const out = {};
+  for (const [k, r] of Object.entries(FILTER_PARAM_RANGES)) out[k] = clampNum(p ? p[k] : undefined, r[0], r[1], r[2]);
+  return out;
+}
+
+function sanitizeCurves(curves) {
+  if (!curves || typeof curves !== 'object') return null;
+  const out = {};
+  for (const ch of ['r', 'g', 'b']) {
+    const arr = curves[ch];
+    if (!Array.isArray(arr) || arr.length !== 256) return null;
+    const vals = arr.map(v => clampNum(v, 0, 65535, 0));
+    for (let i = 1; i < 256; i++) if (vals[i] < vals[i - 1]) return null;
+    out[ch] = vals;
+  }
+  return out;
+}
+
+function fitFilterParams(curves) {
+  const tr = curves.r.map(v => v / 65535), tg = curves.g.map(v => v / 65535), tb = curves.b.map(v => v / 65535);
+  function err(b, c, g, k) {
+    const br = b / 50, co = c / 50, ge = 0.5 + g / 100;
+    let rm = 1, gm = 1, bm = 1;
+    if (k > 6500) rm = 1 + (k - 6500) / 6500 * 0.14;
+    else if (k < 6500) bm = 1 - (6500 - k) / 6500 * 0.16;
+    const norm = Math.max(rm, gm, bm); rm /= norm; gm /= norm; bm /= norm;
+    let e = 0;
+    for (let i = 0; i < 256; i += 8) {
+      let v = Math.pow(i / 255, 1 / ge);
+      v = (v - 0.5) * co + 0.5; v *= br;
+      const vr = Math.min(1, Math.max(0, v * rm)), vg = Math.min(1, Math.max(0, v * gm)), vb = Math.min(1, Math.max(0, v * bm));
+      e += (vr - tr[i]) ** 2 + (vg - tg[i]) ** 2 + (vb - tb[i]) ** 2;
+    }
+    return e;
+  }
+  let best = { e: Infinity, b: 50, c: 50, g: 50, k: 6500 };
+  for (let b = 40; b <= 60; b += 2) for (let c = 36; c <= 62; c += 3) for (let g = 44; g <= 65; g += 3) for (let k = 5500; k <= 8000; k += 350) {
+    const e = err(b, c, g, k); if (e < best.e) best = { e, b, c, g, k };
+  }
+  for (let b = best.b - 2; b <= best.b + 2; b++) for (let c = best.c - 3; c <= best.c + 3; c++) for (let g = best.g - 2; g <= best.g + 2; g++) for (let k = best.k - 350; k <= best.k + 350; k += 100) {
+    if (b < 35 || b > 65 || c < 35 || c > 65 || g < 35 || g > 65 || k < 4500 || k > 8500) continue;
+    const e = err(b, c, g, k); if (e < best.e) best = { e, b, c, g, k };
+  }
+  return { brightness: best.b, contrast: best.c, gamma: best.g, saturation: 55, sharpness: 38, temperature: Math.max(5500, best.k) };
+}
+
+function readIccCurves(filePath) {
+  const data = fs.readFileSync(filePath);
+  if (data.length < 132 || data.toString('latin1', 36, 40) !== 'acsp') throw new Error('不是有效的 ICC / ICM 色彩配置文件');
+  const count = data.readUInt32BE(128);
+  const tags = {};
+  for (let i = 0; i < count; i++) {
+    const off = 132 + i * 12;
+    if (off + 12 > data.length) break;
+    const sig = data.toString('latin1', off, off + 4);
+    tags[sig] = { offset: data.readUInt32BE(off + 4), size: data.readUInt32BE(off + 8) };
+  }
+  function readCurve(tag) {
+    const t = tags[tag];
+    if (!t || t.offset + 12 > data.length) return null;
+    if (data.toString('latin1', t.offset, t.offset + 4) !== 'curv') return null;
+    const n = data.readUInt32BE(t.offset + 8);
+    if (n === 0) {
+      const arr = []; for (let i = 0; i < 256; i++) arr.push(Math.round((i / 255) * 65535)); return arr;
+    }
+    if (n === 1) {
+      const gamma = data.readUInt16BE(t.offset + 12) / 256;
+      const arr = []; for (let i = 0; i < 256; i++) arr.push(Math.round(Math.pow(i / 255, gamma) * 65535)); return arr;
+    }
+    if (t.offset + 12 + n * 2 > data.length) return null;
+    const arr = [];
+    for (let i = 0; i < 256; i++) {
+      const idx = n === 256 ? i : Math.round(i * (n - 1) / 255);
+      arr.push(data.readUInt16BE(t.offset + 12 + idx * 2));
+    }
+    return arr;
+  }
+  const curves = { r: readCurve('rTRC'), g: readCurve('gTRC'), b: readCurve('bTRC') };
+  if (!curves.r || !curves.g || !curves.b) {
+    // 退化到 vcgt 表（部分 LUT 型 ICC 只有 vcgt）
+    const v = tags['vcgt'];
+    if (!v || v.offset + 12 > data.length || data.toString('latin1', v.offset, v.offset + 4) !== 'vcgt') {
+      throw new Error('该 ICC 文件中没有可用的 RGB 曲线（需要 rTRC/gTRC/bTRC 或 vcgt）');
+    }
+    const type = data.readUInt32BE(v.offset + 8);
+    if (type === 0 && v.size >= 1548) {
+      const start = v.size >= 1554 ? 18 : 12;
+      for (const [ch, base] of [['r', start], ['g', start + 512], ['b', start + 1024]]) {
+        const arr = []; for (let i = 0; i < 256; i++) arr.push(data.readUInt16BE(v.offset + base + i * 2));
+        curves[ch] = arr;
+      }
+    } else {
+      throw new Error('暂不支持该类型的 vcgt 表（仅支持 256 点表）');
+    }
+  }
+  const clean = sanitizeCurves(curves);
+  if (!clean) throw new Error('ICC 曲线不是单调递增的 256 点表，无法安全写入显卡 LUT');
+  return clean;
+}
+
+function parseFilterShareText(raw) {
+  let text = String(raw == null ? '' : raw).trim();
+  if (!text) throw new Error('内容为空');
+  let obj = null;
+  if (text.startsWith(FILTER_SHARE_PREFIX) || text.startsWith(LEGACY_FILTER_SHARE_PREFIX)) {
+    const prefix = text.startsWith(FILTER_SHARE_PREFIX) ? FILTER_SHARE_PREFIX : LEGACY_FILTER_SHARE_PREFIX;
+    const b64 = text.slice(prefix.length).replace(/\s+/g, '');
+    try { obj = JSON.parse(Buffer.from(b64, 'base64').toString('utf8')); } catch (e) { throw new Error('分享码损坏，无法解析'); }
+  } else {
+    try { obj = JSON.parse(text); } catch (e) {
+      try { obj = JSON.parse(Buffer.from(text, 'base64').toString('utf8')); } catch (e2) { throw new Error('无法识别预设内容：请粘贴完整的 QINGYUE-PRESET-V1 分享码或 JSON 预设'); }
+    }
+  }
+  if (obj && obj.preset && !obj.params && !obj.curves) obj = obj.preset;
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) throw new Error('预设格式无效');
+  let curves = null;
+  if (obj.curves) {
+    curves = sanitizeCurves(obj.curves);
+    if (!curves) throw new Error('预设中的 ICC 曲线无效（需为 R/G/B 各 256 点且单调不减）');
+  }
+  const params = sanitizeFilterParams(obj.params || (curves ? fitFilterParams(curves) : {}));
+  const name = String(obj.name || '导入的滤镜预设').trim().slice(0, 24) || '导入的滤镜预设';
+  const sub = String(obj.sub || (curves ? 'ICC 曲线 · 导入' : '参数预设 · 导入')).trim().slice(0, 24);
+  const desc = String(obj.desc || '由他人分享的滤镜预设').trim().slice(0, 120);
+  return { name, sub, desc, tag: '导入', source: curves ? 'icc' : 'param', params, curves: curves || undefined };
+}
+
+function filterPresetStorePath() {
+  const file = path.join(app.getPath('userData'), 'filter-presets.json');
+  // 从旧版 FrameX 迁移自定义预设，改名后老用户数据不丢
+  if (!fs.existsSync(file)) {
+    try {
+      const legacy = path.join(app.getPath('appData'), 'FrameX', 'filter-presets.json');
+      if (fs.existsSync(legacy)) { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.copyFileSync(legacy, file); }
+    } catch (_) {}
+  }
+  return file;
+}
+
+function loadCustomFilterPresets() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(filterPresetStorePath(), 'utf8'));
+    if (!Array.isArray(raw)) return [];
+    return raw.filter(p => p && typeof p.id === 'string' && /^u-[a-z0-9]+$/i.test(p.id)).map(p => {
+      const curves = p.curves ? sanitizeCurves(p.curves) : null;
+      return {
+        id: p.id, name: String(p.name || '自定义预设').slice(0, 24), sub: String(p.sub || '我的预设').slice(0, 24),
+        desc: String(p.desc || '').slice(0, 120), tag: '我的', source: curves ? 'icc' : 'param',
+        params: sanitizeFilterParams(p.params), curves: curves || undefined, createdAt: p.createdAt || Date.now()
+      };
+    });
+  } catch (e) { return []; }
+}
+
+function saveCustomFilterPresets(list) {
+  const file = filterPresetStorePath();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(list, null, 2), 'utf8');
+}
+
+function readBuiltinFilterPresets() {
+  const dir = resourcePath('filters');
+  const out = [];
+  try {
+    for (const f of fs.readdirSync(dir).sort()) {
+      if (!f.toLowerCase().endsWith('.json')) continue;
+      try {
+        const raw = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
+        const curves = raw.curves ? sanitizeCurves(raw.curves) : null;
+        out.push({
+          id: raw.id || path.basename(f, '.json'), builtin: true,
+          name: String(raw.name || '内置滤镜').slice(0, 24), sub: String(raw.sub || '内置预设').slice(0, 24),
+          tag: String(raw.tag || '内置').slice(0, 12), desc: String(raw.desc || '').slice(0, 120),
+          source: curves ? 'icc' : 'param', params: sanitizeFilterParams(raw.params),
+          curves: curves || undefined, origin: raw.origin || ''
+        });
+      } catch (_) {}
+    }
+  } catch (_) {}
+  return out;
+}
+
+ipcMain.handle('filter:getPresets', async () => ({
+  ok: true, builtin: readBuiltinFilterPresets(), custom: loadCustomFilterPresets()
+}));
+
+ipcMain.handle('filter:savePreset', async (event, input) => {
+  try {
+    if (!input || typeof input !== 'object') return { ok: false, error: '预设数据无效' };
+    const name = String(input.name || '').trim().slice(0, 24);
+    if (!name) return { ok: false, error: '请填写预设名称' };
+    const curves = input.curves ? sanitizeCurves(input.curves) : null;
+    if (input.curves && !curves) return { ok: false, error: 'ICC 曲线无效（需为 256 点单调曲线）' };
+    const list = loadCustomFilterPresets();
+    let id = typeof input.id === 'string' && /^u-[a-z0-9]+$/i.test(input.id) ? input.id : '';
+    if (!id) id = 'u-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
+    const item = {
+      id, name, sub: String(input.sub || (curves ? 'ICC 曲线 · 我的预设' : '参数预设 · 我的预设')).slice(0, 24),
+      desc: String(input.desc || '').trim().slice(0, 120), tag: String(input.tag || '我的').slice(0, 8),
+      source: curves ? 'icc' : 'param', params: sanitizeFilterParams(input.params),
+      curves: curves || undefined, createdAt: Date.now()
+    };
+    const idx = list.findIndex(p => p.id === id);
+    if (idx >= 0) list[idx] = item; else list.push(item);
+    saveCustomFilterPresets(list);
+    return { ok: true, preset: item, custom: list };
+  } catch (e) { return { ok: false, error: '保存失败：' + (e.message || e) }; }
+});
+
+ipcMain.handle('filter:deletePreset', async (event, id) => {
+  if (typeof id !== 'string' || !/^u-[a-z0-9]+$/i.test(id)) return { ok: false, error: '只能删除自定义预设' };
+  const list = loadCustomFilterPresets().filter(p => p.id !== id);
+  saveCustomFilterPresets(list);
+  return { ok: true, custom: list };
+});
+
+ipcMain.handle('filter:importPresetText', async (event, text) => {
+  try { return { ok: true, draft: parseFilterShareText(text) }; }
+  catch (e) { return { ok: false, error: String(e.message || e) }; }
+});
+
+ipcMain.handle('filter:importPresetFile', async () => {
+  const result = await dialog.showOpenDialog(mainWindow, {
+    title: '选择要导入的滤镜预设（.json / .txt / .icc / .icm）',
+    properties: ['openFile'],
+    filters: [
+      { name: '滤镜预设或 ICC 配置文件', extensions: ['json', 'txt', 'icc', 'icm', 'framex'] },
+      { name: '所有文件', extensions: ['*'] }
+    ]
+  });
+  if (result.canceled || !result.filePaths.length) return { ok: false, cancelled: true };
+  const file = result.filePaths[0];
+  try {
+    const ext = path.extname(file).toLowerCase();
+    if (ext === '.icc' || ext === '.icm') {
+      const curves = readIccCurves(file);
+      const params = fitFilterParams(curves);
+      const base = path.basename(file, path.extname(file)).slice(0, 24);
+      return { ok: true, draft: { name: base || 'ICC 滤镜预设', sub: 'ICC 曲线 · 导入', desc: '从 ICC 色彩配置文件解析的 256 点精确曲线预设', tag: '导入', source: 'icc', params, curves } };
+    }
+    const text = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
+    const draft = parseFilterShareText(text);
+    if (draft.name === '导入的滤镜预设') draft.name = path.basename(file, path.extname(file)).slice(0, 24) || draft.name;
+    return { ok: true, draft };
+  } catch (e) {
+    return { ok: false, error: '导入失败：' + (e.message || e) };
+  }
+});
+
+ipcMain.handle('filter:apply', async (event, payload) => {
+  const exe = resourcePath('tools', 'GammaTool.exe');
+  if (!fs.existsSync(exe)) return { ok: false, error: 'GammaTool 缺失' };
+  if (payload && payload.curves) {
+    const curves = sanitizeCurves(payload.curves);
+    if (!curves) return { ok: false, error: '滤镜曲线无效，无法应用' };
+    const tmp = path.join(os.tmpdir(), 'framex-lut-' + Date.now() + '.txt');
+    try {
+      fs.writeFileSync(tmp, [curves.r, curves.g, curves.b].map(a => a.join(' ')).join('\n'), 'utf8');
+    } catch (e) { return { ok: false, error: '写入曲线文件失败' }; }
+    return new Promise((resolve) => {
+      execFile(exe, ['applycurves', tmp], { encoding: 'utf8', windowsHide: true }, (err, stdout) => {
+        try { fs.unlinkSync(tmp); } catch (_) {}
+        if (err) return resolve({ ok: false, error: '应用 ICC 曲线失败（可能显卡驱动不支持 Gamma Ramp）' });
+        resolve({ ok: true, message: 'ICC 精确曲线已应用到屏幕', raw: stdout.trim() });
+      });
+    });
+  }
+  const params = payload || {};
+  const b = Math.round(Number(params.brightness) || 50);
+  const c = Math.round(Number(params.contrast) || 50);
+  const g = Math.round(Number(params.gamma) || 50);
+  const k = Math.round(Number(params.temperature) || 6500);
+  return new Promise((resolve) => {
+    execFile(exe, ['apply', String(b), String(c), String(g), String(k)], { encoding: 'utf8', windowsHide: true }, (err, stdout) => {
+      if (err) return resolve({ ok: false, error: '应用失败（可能显卡驱动不支持 Gamma Ramp）' });
+      resolve({ ok: true, message: '滤镜已应用到屏幕', raw: stdout.trim() });
+    });
+  });
+});
+
+ipcMain.handle('filter:reset', async () => {
+  const exe = resourcePath('tools', 'GammaTool.exe');
+  return new Promise((resolve) => {
+    execFile(exe, ['reset'], { encoding: 'utf8', windowsHide: true }, (err) => {
+      if (err) return resolve({ ok: false, error: '还原失败' });
+      resolve({ ok: true, message: '屏幕色彩已还原为默认' });
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// System optimization
+// ---------------------------------------------------------------------------
+
+const OPT_DEFS = {
+  gamemode: { label: 'Windows 游戏模式', scope: 'system' },
+  gamebar_dvr: { label: '关闭 Game Bar 与后台录制', scope: 'system' },
+  hags: { label: '硬件加速 GPU 计划 (HAGS)', scope: 'system' },
+  power_plan: { label: '高性能 / 卓越性能电源计划', scope: 'system' },
+  mouse_accel: { label: '关闭鼠标加速', scope: 'system' },
+  network_throttle: { label: '解除网络限速与多媒体节流', scope: 'system' },
+  xbox_services: { label: '禁用 Xbox 后台服务', scope: 'service' },
+  sysmain: { label: '关闭 SysMain 预读取服务', scope: 'service' },
+  wsearch: { label: '关闭 Windows 搜索索引', scope: 'service' },
+  game_priority: { label: '三角洲行动进程高优先级', scope: 'game' },
+  transparency: { label: '关闭系统透明与动画特效', scope: 'system' },
+  temp_clean: { label: '清理系统临时文件（跳过着色器缓存）', scope: 'clean' }
+};
+
+const CPU_OPT_DEFS = {
+  cpu_boost: { label: '处理器性能提升模式（激进）', scope: 'cpu' },
+  cpu_parking: { label: '关闭核心停泊', scope: 'cpu' },
+  cpu_priority: { label: '前台程序优先调度', scope: 'cpu' },
+  cpu_throttle: { label: '关闭 Windows 电源节流', scope: 'cpu' },
+  cpu_pcie: { label: '关闭 PCIe 链接状态电源管理', scope: 'board' },
+  cpu_usb: { label: '关闭 USB 选择性暂停', scope: 'board' }
+};
+
+function buildOptimizeScript(selection) {
+  // selection: [{id, enabled}]
+  return `
+$ErrorActionPreference = 'SilentlyContinue'
+$log = New-Object System.Collections.ArrayList
+function AddLog([string]$s) { [void]$log.Add($s) }
+function SetDword([string]$path, [string]$name, $value) {
+  if (-not (Test-Path $path)) { New-Item -Path $path -Force | Out-Null }
+  New-ItemProperty -Path $path -Name $name -Value $value -PropertyType DWord -Force | Out-Null
+}
+function IsEnabled($id) {
+  return (@($selection | Where-Object { $_.id -eq $id -and $_.enabled })).Count -gt 0
+}
+try {
+  if (IsEnabled 'gamemode') {
+    $p='HKCU:\\Software\\Microsoft\\GameBar'
+    SetDword $p 'GameModeEnabled' 1
+    SetDword $p 'AllowAutoGameMode' 1
+    SetDword $p 'AutoGameModeEnabled' 1
+    AddLog '已开启 Windows 游戏模式'
+  } else {
+    SetDword 'HKCU:\\Software\\Microsoft\\GameBar' 'GameModeEnabled' 0
+    AddLog '已关闭 Windows 游戏模式'
+  }
+  if (IsEnabled 'gamebar_dvr') {
+    SetDword 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\GameDVR' 'AppCaptureEnabled' 0
+    SetDword 'HKCU:\\System\\GameConfigStore' 'GameDVR_Enabled' 0
+    SetDword 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\GameDVR' 'AllowGameDVR' 0
+    AddLog '已关闭 Game Bar 后台录制 / Game DVR'
+  } else {
+    SetDword 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\GameDVR' 'AppCaptureEnabled' 1
+    SetDword 'HKCU:\\System\\GameConfigStore' 'GameDVR_Enabled' 1
+    AddLog '已恢复 Game DVR 默认'
+  }
+  if (IsEnabled 'hags') {
+    SetDword 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers' 'HwSchMode' 2
+    AddLog '已开启硬件加速 GPU 计划（重启后生效）'
+  } else {
+    SetDword 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers' 'HwSchMode' 1
+    AddLog '已关闭硬件加速 GPU 计划（重启后生效）'
+  }
+  if (IsEnabled 'power_plan') {
+    $ultimate = 'e9a42b02-d5df-448d-aa00-03f14749eb61'
+    $out = powercfg -duplicatescheme $ultimate 2>&1 | Out-String
+    $m = [regex]::Match($out, '([0-9a-fA-F-]{36})')
+    if ($m.Success) {
+      powercfg -setactive $m.Groups[1].Value | Out-Null
+      AddLog '已启用“卓越性能”电源计划'
+    } else {
+      powercfg -setactive '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c' | Out-Null
+      AddLog '已启用“高性能”电源计划'
+    }
+  } else {
+    powercfg -setactive '381b4222-f694-41f0-9685-ff5bb260df2e' | Out-Null
+    AddLog '已恢复“平衡”电源计划'
+  }
+  if (IsEnabled 'mouse_accel') {
+    $p='HKCU:\\Control Panel\\Mouse'
+    Set-ItemProperty -Path $p -Name 'MouseSpeed' -Value '0'
+    Set-ItemProperty -Path $p -Name 'MouseThreshold1' -Value '0'
+    Set-ItemProperty -Path $p -Name 'MouseThreshold2' -Value '0'
+    AddLog '已关闭鼠标加速（指针 1:1）'
+  } else {
+    $p='HKCU:\\Control Panel\\Mouse'
+    Set-ItemProperty -Path $p -Name 'MouseSpeed' -Value '1'
+    Set-ItemProperty -Path $p -Name 'MouseThreshold1' -Value '6'
+    Set-ItemProperty -Path $p -Name 'MouseThreshold2' -Value '10'
+    AddLog '已恢复鼠标加速默认'
+  }
+  if (IsEnabled 'network_throttle') {
+    $p='HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile'
+    SetDword $p 'NetworkThrottlingIndex' -1
+    SetDword $p 'SystemResponsiveness' 0
+    $g=$p + '\\Tasks\\Games'
+    SetDword $g 'GPU Priority' 8
+    SetDword $g 'Priority' 6
+    Set-ItemProperty -Path $g -Name 'Scheduling Category' -Value 'High'
+    Set-ItemProperty -Path $g -Name 'SFIO Priority' -Value 'High'
+    AddLog '已解除网络限速并提升游戏多媒体调度优先级'
+  } else {
+    $p='HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile'
+    SetDword $p 'NetworkThrottlingIndex' 10
+    SetDword $p 'SystemResponsiveness' 20
+    $g=$p + '\\Tasks\\Games'
+    SetDword $g 'GPU Priority' 8
+    SetDword $g 'Priority' 2
+    Set-ItemProperty -Path $g -Name 'Scheduling Category' -Value 'Medium'
+    Set-ItemProperty -Path $g -Name 'SFIO Priority' -Value 'Normal'
+    AddLog '已恢复多媒体系统调度默认'
+  }
+  if (IsEnabled 'xbox_services') {
+    foreach ($s in @('XblAuthManager','XblGameSave','XboxGipSvc','XboxNetApiSvc')) {
+      if (Get-Service -Name $s -ErrorAction SilentlyContinue) {
+        Stop-Service -Name $s -Force -ErrorAction SilentlyContinue
+        Set-Service -Name $s -StartupType Disabled -ErrorAction SilentlyContinue
+      }
+    }
+    AddLog '已禁用 Xbox 相关后台服务'
+  } else {
+    foreach ($s in @('XblAuthManager','XblGameSave','XboxGipSvc','XboxNetApiSvc')) {
+      if (Get-Service -Name $s -ErrorAction SilentlyContinue) { Set-Service -Name $s -StartupType Manual -ErrorAction SilentlyContinue }
+    }
+    AddLog '已恢复 Xbox 服务为手动启动'
+  }
+  if (IsEnabled 'sysmain') {
+    if (Get-Service -Name 'SysMain' -ErrorAction SilentlyContinue) {
+      Stop-Service -Name 'SysMain' -Force -ErrorAction SilentlyContinue
+      Set-Service -Name 'SysMain' -StartupType Disabled -ErrorAction SilentlyContinue
+    }
+    AddLog '已关闭 SysMain'
+  } else {
+    if (Get-Service -Name 'SysMain' -ErrorAction SilentlyContinue) { Set-Service -Name 'SysMain' -StartupType Automatic -ErrorAction SilentlyContinue }
+    AddLog '已恢复 SysMain'
+  }
+  if (IsEnabled 'wsearch') {
+    if (Get-Service -Name 'WSearch' -ErrorAction SilentlyContinue) {
+      Stop-Service -Name 'WSearch' -Force -ErrorAction SilentlyContinue
+      Set-Service -Name 'WSearch' -StartupType Disabled -ErrorAction SilentlyContinue
+    }
+    AddLog '已关闭 Windows 搜索索引'
+  } else {
+    if (Get-Service -Name 'WSearch' -ErrorAction SilentlyContinue) { Set-Service -Name 'WSearch' -StartupType Automatic -ErrorAction SilentlyContinue }
+    AddLog '已恢复 Windows 搜索索引'
+  }
+  if (IsEnabled 'game_priority') {
+    $p='HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\deltaforceclient-win64-shipping.exe\\PerfOptions'
+    if (-not (Test-Path $p)) { New-Item -Path $p -Force | Out-Null }
+    SetDword $p 'CpuPriorityClass' 3
+    SetDword $p 'IoPriority' 3
+    AddLog '已将三角洲行动主进程设为高优先级'
+  } else {
+    $p='HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\deltaforceclient-win64-shipping.exe\\PerfOptions'
+    if (Test-Path $p) { SetDword $p 'CpuPriorityClass' 2 }
+    AddLog '已恢复三角洲行动进程优先级'
+  }
+  if (IsEnabled 'transparency') {
+    SetDword 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize' 'EnableTransparency' 0
+    Set-ItemProperty -Path 'HKCU:\\Control Panel\\Desktop\\WindowMetrics' -Name 'MinAnimate' -Value '0' -ErrorAction SilentlyContinue
+    AddLog '已关闭系统透明与窗口动画'
+  } else {
+    SetDword 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize' 'EnableTransparency' 1
+    Set-ItemProperty -Path 'HKCU:\\Control Panel\\Desktop\\WindowMetrics' -Name 'MinAnimate' -Value '1' -ErrorAction SilentlyContinue
+    AddLog '已恢复系统透明效果'
+  }
+  if (IsEnabled 'temp_clean') {
+    $before = 0
+    $paths = @($env:TEMP, (Join-Path $env:SystemRoot 'Temp'))
+    foreach ($dir in $paths) {
+      if (-not (Test-Path $dir)) { continue }
+      Get-ChildItem -Path $dir -Force -ErrorAction SilentlyContinue | Where-Object {
+        $_.Name -notmatch 'NVIDIA.*(Cache|DXCache|D3DSCache)|DXCache|D3DSCache|GLCache' -and $_.LastWriteTime -lt (Get-Date).AddHours(-12)
+      } | ForEach-Object {
+        try {
+          $size = 0
+          if ($_.PSIsContainer) { $size = (Get-ChildItem $_.FullName -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum } else { $size = $_.Length }
+          Remove-Item $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+          $before += [int64]$size
+        } catch {}
+      }
+    }
+    AddLog ('已清理临时文件约 ' + [math]::Round($before / 1MB, 1) + ' MB（已跳过着色器缓存）')
+  }
+  $cpuSel = @($selection | Where-Object { $_.id -like 'cpu_*' })
+  if ($cpuSel.Count -gt 0) {
+    $subCpu = '54533251-82be-4824-96c1-47b60b740d00'
+    $setBoost = 'be337238-0d82-4146-a960-4f3749d470c7'
+    $setPark = '0cc5b647-c1df-4637-891a-dec35c318583'
+    $subPcie = '501a4d13-42af-4429-9fd1-a8218c268e20'
+    $setAspm = 'ee12f906-d277-404b-b6da-e5fa1a576df5'
+    $subUsb = '2a737441-1930-4402-8d77-b2bebba308a3'
+    $setUsb = '48e6b7a6-50f5-4782-a5d4-53bb8f07e226'
+    function HasCpu($id) { return (@($cpuSel | Where-Object { $_.id -eq $id })).Count -gt 0 }
+    if (HasCpu 'cpu_boost') {
+      if (IsEnabled 'cpu_boost') { powercfg /setacvalueindex SCHEME_CURRENT $subCpu $setBoost 2 | Out-Null; AddLog 'CPU 睿频策略已设为“激进”（接通电源时）' }
+      else { powercfg /setacvalueindex SCHEME_CURRENT $subCpu $setBoost 1 | Out-Null; AddLog '已恢复 CPU 睿频策略默认（启用）' }
+    }
+    if (HasCpu 'cpu_parking') {
+      if (IsEnabled 'cpu_parking') { powercfg /setacvalueindex SCHEME_CURRENT $subCpu $setPark 100 | Out-Null; AddLog '已关闭核心停泊（全部核心保持可调度）' }
+      else { powercfg /setacvalueindex SCHEME_CURRENT $subCpu $setPark 10 | Out-Null; AddLog '已恢复核心停泊默认' }
+    }
+    if (HasCpu 'cpu_priority') {
+      $pp = 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\PriorityControl'
+      if (IsEnabled 'cpu_priority') { SetDword $pp 'Win32PrioritySeparation' 38; AddLog '已设置前台程序优先调度（Win32PrioritySeparation=38）' }
+      else { SetDword $pp 'Win32PrioritySeparation' 2; AddLog '已恢复前台调度默认' }
+    }
+    if (HasCpu 'cpu_throttle') {
+      $pt = 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Power\\PowerThrottling'
+      if (IsEnabled 'cpu_throttle') { SetDword $pt 'PowerThrottlingOff' 1; AddLog '已关闭 Windows 电源节流（重启后完全生效）' }
+      else { SetDword $pt 'PowerThrottlingOff' 0; AddLog '已恢复 Windows 电源节流默认' }
+    }
+    if (HasCpu 'cpu_pcie') {
+      if (IsEnabled 'cpu_pcie') { powercfg /setacvalueindex SCHEME_CURRENT $subPcie $setAspm 0 | Out-Null; AddLog '已关闭 PCIe 链接状态电源管理（ASPM）' }
+      else { powercfg /setacvalueindex SCHEME_CURRENT $subPcie $setAspm 1 | Out-Null; AddLog '已恢复 PCIe 链接电源管理默认' }
+    }
+    if (HasCpu 'cpu_usb') {
+      if (IsEnabled 'cpu_usb') { powercfg /setacvalueindex SCHEME_CURRENT $subUsb $setUsb 0 | Out-Null; AddLog '已关闭 USB 选择性暂停' }
+      else { powercfg /setacvalueindex SCHEME_CURRENT $subUsb $setUsb 1 | Out-Null; AddLog '已恢复 USB 选择性暂停默认' }
+    }
+    powercfg /setactive SCHEME_CURRENT | Out-Null
+    AddLog 'CPU / 平台电源设置已刷新到当前电源计划'
+  }
+  $r = @{ ok = $true; log = $log }
+} catch {
+  $r = @{ ok = $false; error = $_.Exception.Message; log = $log }
+}
+$r | ConvertTo-Json -Depth 4 -Compress | Out-File -FilePath '__OUTFILE__' -Encoding utf8
+`;
+}
+
+ipcMain.handle('optimize:getState', async () => {
+  const ps = `
+$ErrorActionPreference='SilentlyContinue'
+function D($path, $name, $default = 0) {
+  try { $v = (Get-ItemProperty -Path $path -Name $name -ErrorAction Stop).$name; if ($null -eq $v) { return $default }; return [int64]$v } catch { return $default }
+}
+function SvcDisabled($name) {
+  $s = Get-Service -Name $name -ErrorAction SilentlyContinue
+  if (-not $s) { return $true }
+  return ([string]$s.StartType -eq 'Disabled')
+}
+$active = (powercfg /getactivescheme) -join ' '
+$mScheme = [regex]::Match($active, '([0-9a-fA-F]{8}-[0-9a-fA-F-]{27})')
+$schemeGuid = if ($mScheme.Success) { $mScheme.Groups[1].Value } else { '' }
+function PVal($sub, $setting, $default = 0) {
+  if (-not $schemeGuid) { return $default }
+  $p = 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Power\\User\\PowerSchemes\\' + $schemeGuid + '\\' + $sub + '\\' + $setting
+  return (D $p 'ACSettingIndex' $default)
+}
+$state = @{
+  gamemode = ((D 'HKCU:\\Software\\Microsoft\\GameBar' 'GameModeEnabled' 1) -eq 1)
+  gamebar_dvr = ((D 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\GameDVR' 'AppCaptureEnabled' 1) -eq 0)
+  hags = ((D 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers' 'HwSchMode' 2) -eq 2)
+  power_plan = ($active -match '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c|e9a42b02-d5df-448d-aa00-03f14749eb61')
+  mouse_accel = ((Get-ItemProperty 'HKCU:\\Control Panel\\Mouse' -Name 'MouseSpeed' -ErrorAction SilentlyContinue).MouseSpeed -eq '0')
+  network_throttle = ((D 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile' 'SystemResponsiveness' 20) -eq 0)
+  xbox_services = (SvcDisabled 'XblAuthManager') -and (SvcDisabled 'XblGameSave')
+  sysmain = (SvcDisabled 'SysMain')
+  wsearch = (SvcDisabled 'WSearch')
+  game_priority = ((D 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\deltaforceclient-win64-shipping.exe\\PerfOptions' 'CpuPriorityClass' 2) -eq 3)
+  transparency = ((D 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize' 'EnableTransparency' 1) -eq 0)
+  temp_clean = $false
+  cpu_boost = ((PVal '54533251-82be-4824-96c1-47b60b740d00' 'be337238-0d82-4146-a960-4f3749d470c7' 1) -eq 2)
+  cpu_parking = ((PVal '54533251-82be-4824-96c1-47b60b740d00' '0cc5b647-c1df-4637-891a-dec35c318583' 10) -ge 100)
+  cpu_priority = ((D 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\PriorityControl' 'Win32PrioritySeparation' 2) -eq 38)
+  cpu_throttle = ((D 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Power\\PowerThrottling' 'PowerThrottlingOff' 0) -eq 1)
+  cpu_pcie = ((PVal '501a4d13-42af-4429-9fd1-a8218c268e20' 'ee12f906-d277-404b-b6da-e5fa1a576df5' 1) -eq 0)
+  cpu_usb = ((PVal '2a737441-1930-4402-8d77-b2bebba308a3' '48e6b7a6-50f5-4782-a5d4-53bb8f07e226' 1) -eq 0)
+}
+$state | ConvertTo-Json -Compress
+`;
+  const res = await runPS(ps);
+  const state = parseJsonOutput(res, {});
+  return { ok: true, state };
+});
+
+ipcMain.handle('optimize:apply', async (event, selection) => {
+  if (!Array.isArray(selection)) return { ok: false, error: '参数错误' };
+  const safe = selection
+    .filter(x => x && (OPT_DEFS[x.id] || CPU_OPT_DEFS[x.id]))
+    .map(x => ({ id: String(x.id), enabled: !!x.enabled }));
+  if (!safe.length) return { ok: false, error: '未选择任何优化项' };
+  const tmpDir = path.join(os.tmpdir(), 'framex-opt');
+  fs.mkdirSync(tmpDir, { recursive: true });
+  const stamp = Date.now();
+  const ps1 = path.join(tmpDir, `apply-${stamp}.ps1`);
+  const outFile = path.join(tmpDir, `result-${stamp}.json`);
+  const selectionJson = JSON.stringify(safe).replace(/'/g, "''");
+  let script = buildOptimizeScript2(selectionJson, outFile.replace(/'/g, "''"));
+  fs.writeFileSync(ps1, '\ufeff' + script, 'utf8');
+  const launcher = `
+$ErrorActionPreference='Stop'
+try {
+  $args = @('-NoProfile','-ExecutionPolicy','Bypass','-File','"${ps1.replace(/'/g, "''")}"')
+  $p = Start-Process powershell.exe -ArgumentList $args -Verb RunAs -Wait -PassThru -WindowStyle Hidden
+  [PSCustomObject]@{ ok=$true; pid=$p.Id } | ConvertTo-Json -Compress
+} catch {
+  [PSCustomObject]@{ ok=$false; error=$_.Exception.Message } | ConvertTo-Json -Compress
+}
+`;
+  const res = await runPS(launcher, 120000);
+  const launchResult = parseJsonOutput(res, null);
+  if (!launchResult || !launchResult.ok) {
+    const em = (launchResult && launchResult.error) || res.stderr || res.stdout || '未知错误';
+    return { ok: false, error: /cancel/i.test(em) ? '已取消 UAC 提权，未做任何修改' : ('执行失败：' + em) };
+  }
+  if (fs.existsSync(outFile)) {
+    let text = fs.readFileSync(outFile, 'utf8').replace(/^\uFEFF/, '').trim();
+    const parsed = parseJsonOutput({ stdout: text }, null);
+    if (parsed) return parsed;
+  }
+  return { ok: false, error: '未收到优化脚本结果（可能被安全软件拦截）' };
+});
+
+function buildOptimizeScript2(selectionJson, outFile) {
+  const script = buildOptimizeScript();
+  return script
+    .replace('return (@($selection |', 'return (@($selection |')
+    .replace('function IsEnabled($id) {\n  return (@($selection | Where-Object { $_.id -eq $id -and $_.enabled })).Count -gt 0\n}',
+      `$selection = ConvertFrom-Json '${selectionJson}'\nfunction IsEnabled($id) {\n  return (@($selection | Where-Object { $_.id -eq $id -and $_.enabled })).Count -gt 0\n}`)
+    .replace('__OUTFILE__', outFile);
+}
+
+// ---------------------------------------------------------------------------
+// window controls
+// ---------------------------------------------------------------------------
+
+ipcMain.handle('window:minimize', () => { if (mainWindow) mainWindow.minimize(); });
+ipcMain.handle('window:toggleMaximize', () => {
+  if (!mainWindow) return false;
+  if (mainWindow.isMaximized()) mainWindow.unmaximize(); else mainWindow.maximize();
+  return mainWindow.isMaximized();
+});
+ipcMain.handle('window:close', () => { if (mainWindow) mainWindow.close(); });
+ipcMain.handle('app:openExternal', (e, url) => {
+  if (typeof url === 'string' && /^https?:\/\//i.test(url)) shell.openExternal(url);
+});
+ipcMain.handle('app:openPath', (e, p) => {
+  if (typeof p === 'string' && fs.existsSync(p)) shell.openPath(p);
+});
+ipcMain.handle('app:getDownloads', () => app.getPath('downloads'));
+
+// ---------------------------------------------------------------------------
+// Settings, tray, update check & in-app updater
+// ---------------------------------------------------------------------------
+
+function getUpdateConfig() {
+  try {
+    const p = path.join(__dirname, 'resources', 'update-config.json');
+    const raw = JSON.parse(fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, ''));
+    return {
+      defaultSource: typeof raw.defaultSource === 'string' ? raw.defaultSource.trim() : '',
+      releasesPage: typeof raw.releasesPage === 'string' ? raw.releasesPage.trim() : ''
+    };
+  } catch (_) {
+    return { defaultSource: '', releasesPage: '' };
+  }
+}
+
+// 将 GitHub/Gitee 仓库链接统一转成 API 地址；也兼容 owner/repo 简写和任意 JSON 清单 URL
+function normalizeUpdateSource(raw) {
+  let s = String(raw || '').trim();
+  if (!s) return '';
+  if (/^[\w.-]+\/[\w.-]+$/.test(s)) return `https://api.github.com/repos/${s}/releases/latest`;
+  try {
+    const u = new URL(s);
+    if (!/^https?:$/.test(u.protocol)) return '';
+    const host = u.hostname.replace(/^www\./i, '').toLowerCase();
+    if (host === 'github.com') {
+      const parts = u.pathname.split('/').filter(Boolean);
+      if (parts.length >= 2) return `https://api.github.com/repos/${parts[0]}/${parts[1].replace(/\.git$/i, '')}/releases/latest`;
+    }
+    if (host === 'gitee.com') {
+      const parts = u.pathname.split('/').filter(Boolean);
+      if (parts.length >= 2) return `https://gitee.com/api/v5/repos/${parts[0]}/${parts[1].replace(/\.git$/i, '')}/releases/latest`;
+    }
+    return s;
+  } catch (_) {
+    return '';
+  }
+}
+
+ipcMain.handle('settings:get', async () => {
+  const cfg = getUpdateConfig();
+  return {
+    ok: true,
+    version: app.getVersion(),
+    settings: {
+      autoStart: getAutoStartState(),
+      tray: !!appSettings.tray,
+      updateUrl: appSettings.updateUrl || '',
+      defaultSource: cfg.defaultSource || '',
+      effectiveSource: (appSettings.updateUrl || cfg.defaultSource || ''),
+      hasDefaultSource: !!cfg.defaultSource
+    }
+  };
+});
+
+ipcMain.handle('settings:set', async (event, patch) => {
+  if (!patch || typeof patch !== 'object') return { ok: false, error: '参数错误' };
+  let updateUrl = appSettings.updateUrl || '';
+  if (typeof patch.updateUrl === 'string') {
+    const u = patch.updateUrl.trim();
+    const valid = /^https?:\/\//i.test(u) || /^[\w.-]+\/[\w.-]+$/.test(u);
+    if (u && !valid) return { ok: false, error: '更新源请填 GitHub 仓库链接（如 https://github.com/用户名/仓库）、owner/repo，或 http(s) 开头的 JSON 清单地址' };
+    updateUrl = u.slice(0, 500);
+  }
+  if (typeof patch.autoStart === 'boolean') {
+    if (!applyAutoStart(patch.autoStart)) return { ok: false, error: '写入开机启动项失败（可能被安全软件拦截）' };
+  }
+  if (typeof patch.tray === 'boolean') appSettings.tray = patch.tray;
+  appSettings.updateUrl = updateUrl;
+  saveAppSettings();
+  syncTray();
+  if (!appSettings.tray && mainWindow && !mainWindow.isVisible()) showMainWindow();
+  const cfg = getUpdateConfig();
+  return {
+    ok: true,
+    version: app.getVersion(),
+    settings: {
+      autoStart: getAutoStartState(),
+      tray: !!appSettings.tray,
+      updateUrl: appSettings.updateUrl,
+      defaultSource: cfg.defaultSource || '',
+      effectiveSource: (appSettings.updateUrl || cfg.defaultSource || ''),
+      hasDefaultSource: !!cfg.defaultSource
+    }
+  };
+});
+
+function compareVersions(a, b) {
+  const pa = String(a || '').replace(/^v/i, '').split(/[.\-+]/).map(n => parseInt(n, 10) || 0);
+  const pb = String(b || '').replace(/^v/i, '').split(/[.\-+]/).map(n => parseInt(n, 10) || 0);
+  const len = Math.max(pa.length, pb.length, 3);
+  for (let i = 0; i < len; i++) {
+    const x = pa[i] || 0, y = pb[i] || 0;
+    if (x > y) return 1;
+    if (x < y) return -1;
+  }
+  return 0;
+}
+
+function fetchJson(url, redirects = 0, extraHeaders = null) {
+  return new Promise((resolve, reject) => {
+    if (redirects > 4) return reject(new Error('重定向次数过多'));
+    let parsedUrl;
+    try { parsedUrl = new URL(url); } catch (_) { return reject(new Error('地址格式无效')); }
+    if (!/^https?:$/.test(parsedUrl.protocol)) return reject(new Error('只支持 http / https 地址'));
+    const mod = parsedUrl.protocol === 'https:' ? https : require('http');
+    const req = mod.get(parsedUrl, {
+      headers: Object.assign({
+        'User-Agent': `QingyueDebugOS/${app.getVersion()} (Windows)`,
+        'Accept': 'application/json, text/plain, */*',
+        'Cache-Control': 'no-cache'
+      }, extraHeaders || {}),
+      timeout: 15000
+    }, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        res.resume();
+        return fetchJson(new URL(res.headers.location, parsedUrl).toString(), redirects + 1, extraHeaders).then(resolve, reject);
+      }
+      if (res.statusCode !== 200) {
+        const code = res.statusCode;
+        res.resume();
+        if (code === 404) return reject(new Error('HTTP 404（仓库或 Release 不存在）'));
+        if (code === 403) return reject(new Error('HTTP 403（可能是访问频率受限，可稍后重试）'));
+        return reject(new Error('HTTP ' + code));
+      }
+      let data = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => {
+        data += chunk;
+        if (data.length > 500000) { req.destroy(); reject(new Error('更新源返回内容过大')); }
+      });
+      res.on('end', () => {
+        try { resolve(JSON.parse(data.replace(/^\uFEFF/, ''))); }
+        catch (_) { reject(new Error('更新源返回的不是有效 JSON')); }
+      });
+      res.on('error', reject);
+    });
+    req.on('timeout', () => req.destroy(new Error('连接超时')));
+    req.on('error', reject);
+  });
+}
+
+function parseUpdateFeed(data) {
+  if (!data || typeof data !== 'object') return null;
+  const rawVer = String(data.version || data.latestVersion || data.tag_name || data.tagName || '').trim();
+  const verMatch = rawVer.match(/\d+(?:\.\d+){1,3}/);
+  const version = verMatch ? verMatch[0] : rawVer.replace(/^v/i, '');
+  const notes = String(data.notes || data.changelog || data.body || data.description || '').slice(0, 2000);
+  const sha256 = typeof data.sha256 === 'string' ? data.sha256.trim() : '';
+  let releasePage = typeof data.html_url === 'string' ? data.html_url : '';
+  if (!releasePage && typeof data.releasePage === 'string') releasePage = data.releasePage;
+  let downloadUrl = '';
+  let assetName = '';
+  let assetSize = 0;
+  if (Array.isArray(data.assets)) {
+    const assets = data.assets.filter(a => a && (a.browser_download_url || a.download_url));
+    const zips = assets.filter(a => /\.zip($|\?)/i.test(String(a.name || a.browser_download_url || a.download_url || '')));
+    const chosen = zips.find(a => /win|windows|win64|win32/i.test(String(a.name || ''))) || zips[0] || null;
+    if (chosen) {
+      downloadUrl = chosen.browser_download_url || chosen.download_url || '';
+      assetName = String(chosen.name || '');
+      assetSize = Number(chosen.size) || 0;
+    }
+  }
+  if (!downloadUrl) {
+    const candidate = data.downloadUrl || data.download_url || data.url || '';
+    if (typeof candidate === 'string' && /^https?:\/\//i.test(candidate)) {
+      if (/\.zip($|\?)/i.test(candidate) || data.downloadUrl || data.download_url) downloadUrl = candidate;
+      else if (!releasePage) releasePage = candidate;
+    }
+  }
+  if (!releasePage && typeof data.url === 'string' && /^https?:\/\//i.test(data.url) && !/\.zip($|\?)/i.test(data.url)) releasePage = data.url;
+  return { version, notes, downloadUrl, assetName, assetSize, sha256, releasePage };
+}
+
+ipcMain.handle('app:checkUpdate', async (event, overrideUrl) => {
+  const override = overrideUrl != null ? String(overrideUrl).trim() : '';
+  const cfg = getUpdateConfig();
+  const configured = override || (appSettings.updateUrl || '').trim() || cfg.defaultSource || '';
+  if (!configured) return { ok: false, error: '还没有配置更新源：请在设置里填入 GitHub 仓库地址（如 https://github.com/用户名/仓库）后再检查' };
+  const apiUrl = normalizeUpdateSource(configured);
+  if (!apiUrl) return { ok: false, error: '更新源地址无效：请填 GitHub 仓库链接或 http(s) 开头的 JSON 清单地址' };
+  try {
+    const data = await fetchJson(apiUrl, 0, { 'Accept': 'application/vnd.github+json, application/json' });
+    const parsed = parseUpdateFeed(data);
+    if (!parsed || !parsed.version) return { ok: false, error: '更新源缺少版本号（version / tag_name）' };
+    const current = app.getVersion();
+    return {
+      ok: true,
+      currentVersion: current,
+      latestVersion: parsed.version,
+      hasUpdate: compareVersions(parsed.version, current) > 0,
+      notes: parsed.notes,
+      url: parsed.releasePage || parsed.downloadUrl || '',
+      releasePage: parsed.releasePage || (cfg.releasesPage && !(appSettings.updateUrl || override) ? cfg.releasesPage : ''),
+      downloadUrl: parsed.downloadUrl || '',
+      assetName: parsed.assetName || '',
+      assetSize: parsed.assetSize || 0,
+      sha256: parsed.sha256 || '',
+      sourceUrl: apiUrl
+    };
+  } catch (e) {
+    return { ok: false, error: '检查更新失败：' + (e && e.message ? e.message : e) };
+  }
+});
+
+// ---------------------------------------------------------------------------
+// In-app update download & install
+// ---------------------------------------------------------------------------
+
+const UPDATE_ID = 'app-update';
+function sendUpdateProgress(payload) {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('update:progress', payload);
+}
+
+function safeUpdateFileName(name, version) {
+  let n = String(name || '').split(/[\\/]/).pop();
+  n = n.replace(/[<>:"|?*\x00-\x1f]/g, '_').trim();
+  if (!n || !/\.zip$/i.test(n)) {
+    const v = String(version || '').replace(/[^\w.-]/g, '');
+    n = `清约调试OS-v${v || 'new'}-win64.zip`;
+  }
+  return n.slice(0, 120);
+}
+
+function sha256File(file) {
+  const crypto = require('crypto');
+  const h = crypto.createHash('sha256');
+  const fd = fs.openSync(file, 'r');
+  try {
+    const buf = Buffer.alloc(1024 * 1024);
+    let n;
+    while ((n = fs.readSync(fd, buf, 0, buf.length, null)) > 0) h.update(buf.subarray(0, n));
+  } finally {
+    fs.closeSync(fd);
+  }
+  return h.digest('hex');
+}
+
+ipcMain.handle('app:downloadUpdate', async (event, payload) => {
+  const { url, fileName, version, sha256 } = payload || {};
+  if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return { ok: false, error: '更新包下载地址无效' };
+  const outName = safeUpdateFileName(fileName, version);
+  const destDir = app.getPath('downloads');
+  const dest = path.join(destDir, outName);
+  const part = dest + '.part';
+  try {
+    if (fs.existsSync(part)) fs.unlinkSync(part);
+    sendUpdateProgress({ id: UPDATE_ID, status: 'connecting', received: 0, total: 0, percent: 0, fileName: outName });
+    await downloadOnce(url, part, UPDATE_ID, 0, sendUpdateProgress, {
+      'User-Agent': `QingyueDebugOS/${app.getVersion()} (Windows)`,
+      'Accept': 'application/octet-stream, */*',
+      'Accept-Language': 'zh-CN,zh;q=0.9'
+    });
+    if (!fs.existsSync(part)) throw new Error('没有收到更新文件');
+    const size = fs.statSync(part).size;
+    if (size < 100000) throw new Error('下载的文件太小，可能不是有效的更新包');
+    const fd = fs.openSync(part, 'r');
+    const sig = Buffer.alloc(4);
+    fs.readSync(fd, sig, 0, 4, 0);
+    fs.closeSync(fd);
+    if (sig[0] !== 0x50 || sig[1] !== 0x4B) throw new Error('下载的文件不是有效的 ZIP 压缩包');
+    if (sha256) {
+      const actual = sha256File(part);
+      if (actual.toLowerCase() !== String(sha256).toLowerCase()) throw new Error('更新包 SHA-256 校验失败，文件可能不完整');
+    }
+    if (fs.existsSync(dest)) fs.unlinkSync(dest);
+    fs.renameSync(part, dest);
+    sendUpdateProgress({ id: UPDATE_ID, status: 'done', received: size, total: size, percent: 100, fileName: outName });
+    return { ok: true, path: dest, fileName: outName, size };
+  } catch (e) {
+    const msg = String((e && e.message) || e || '未知错误');
+    const cancelled = /已取消|cancel/i.test(msg);
+    try { if (fs.existsSync(part)) fs.unlinkSync(part); } catch (_) {}
+    if (!cancelled) sendUpdateProgress({ id: UPDATE_ID, status: 'error', error: msg });
+    return { ok: false, cancelled, error: cancelled ? '已取消下载' : ('下载失败：' + msg) };
+  }
+});
+
+ipcMain.handle('app:cancelUpdate', async () => {
+  const d = activeDownloads.get(UPDATE_ID);
+  if (d) {
+    try { if (d.req) d.req.destroy(new Error('已取消')); } catch (_) {}
+    try { if (d.out) d.out.destroy(); } catch (_) {}
+    activeDownloads.delete(UPDATE_ID);
+  }
+  sendUpdateProgress({ id: UPDATE_ID, status: 'cancelled' });
+  return { ok: true };
+});
+
+function buildUpdaterScript(p) {
+  const q = (s) => "'" + String(s == null ? '' : s).replace(/'/g, "''") + "'";
+  return `$WaitPid = ${Number(p.waitPid) || 0}
+$ZipPath = ${q(p.zipPath)}
+$AppDir = ${q(p.appDir)}
+$ExeName = ${q(p.exeName)}
+$LogPath = ${q(p.logPath)}
+$ErrorActionPreference = 'Stop'
+$script:BackupDir = $null
+$script:Renamed = $false
+function Write-Log([string]$s) {
+  try { Add-Content -LiteralPath $LogPath -Value (('[{0}] {1}' -f (Get-Date -Format 'HH:mm:ss'), $s)) -Encoding UTF8 } catch {}
+}
+function Restore-Old {
+  if ($script:Renamed -and $script:BackupDir -and (Test-Path -LiteralPath $script:BackupDir)) {
+    try {
+      if (Test-Path -LiteralPath $AppDir) {
+        $leftExe = Join-Path $AppDir $ExeName
+        if (-not (Test-Path -LiteralPath $leftExe)) { Remove-Item -LiteralPath $AppDir -Recurse -Force -ErrorAction SilentlyContinue }
+      }
+      if (-not (Test-Path -LiteralPath $AppDir)) {
+        Rename-Item -LiteralPath $script:BackupDir -NewName (Split-Path -Leaf $AppDir) -ErrorAction Stop
+        Write-Log 'restored old app folder'
+      }
+    } catch { Write-Log ('restore failed: ' + $_.Exception.Message) }
+  }
+}
+try {
+  Write-Log ('updater start, waiting pid ' + $WaitPid)
+  try { Wait-Process -Id $WaitPid -Timeout 40 -ErrorAction SilentlyContinue } catch {}
+  $extract = Join-Path $env:TEMP ('qingyue-update\\extract-' + [guid]::NewGuid().ToString('N'))
+  New-Item -ItemType Directory -Path $extract -Force | Out-Null
+  Write-Log ('extracting ' + $ZipPath)
+  $tar = Join-Path $env:SystemRoot 'System32\\tar.exe'
+  if (Test-Path -LiteralPath $tar) {
+    & $tar -xf $ZipPath -C $extract | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw ('tar 解压失败，退出码 ' + $LASTEXITCODE) }
+  } else {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($ZipPath, $extract)
+  }
+  $found = Get-ChildItem -LiteralPath $extract -Recurse -Filter $ExeName -File -ErrorAction SilentlyContinue | Select-Object -First 1
+  if (-not $found) { throw ('更新包中未找到 ' + $ExeName) }
+  $newRoot = $found.Directory.FullName
+  Write-Log ('new root: ' + $newRoot)
+  $leaf = Split-Path -Leaf $AppDir
+  $parent = Split-Path -Parent $AppDir
+  $backupName = $leaf + '.old-' + (Get-Date -Format 'yyyyMMddHHmmss')
+  $script:BackupDir = Join-Path $parent $backupName
+  $renamedOk = $false
+  for ($i = 0; $i -lt 20; $i++) {
+    try {
+      Rename-Item -LiteralPath $AppDir -NewName $backupName -ErrorAction Stop
+      $script:Renamed = $true
+      $renamedOk = $true
+      break
+    } catch {
+      Start-Sleep -Milliseconds 800
+    }
+  }
+  if (-not $renamedOk) { throw '无法替换程序文件夹（可能仍在被占用或没有写入权限）' }
+  Write-Log ('renamed old folder to ' + $backupName)
+  try {
+    Move-Item -LiteralPath $newRoot -Destination $AppDir -ErrorAction Stop
+  } catch {
+    Write-Log ('move new app failed: ' + $_.Exception.Message)
+    Restore-Old
+    throw
+  }
+  Write-Log 'new app placed'
+  $exe = Join-Path $AppDir $ExeName
+  if (-not (Test-Path -LiteralPath $exe)) { throw '更新后未找到主程序' }
+  Start-Process -FilePath $exe -WorkingDirectory $AppDir
+  Write-Log 'started new app'
+  Start-Sleep -Seconds 4
+  try { Remove-Item -LiteralPath $script:BackupDir -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+  try { Remove-Item -LiteralPath $extract -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+  Write-Log 'update done'
+} catch {
+  $msg = $_.Exception.Message
+  Write-Log ('FAILED: ' + $msg)
+  Restore-Old
+  $oldExe = Join-Path $AppDir $ExeName
+  if (Test-Path -LiteralPath $oldExe) { try { Start-Process -FilePath $oldExe -WorkingDirectory $AppDir } catch {} }
+  try {
+    Add-Type -AssemblyName PresentationFramework
+    [System.Windows.MessageBox]::Show(('自动更新失败：' + $msg + [Environment]::NewLine + [Environment]::NewLine + '已尽量恢复旧版本。可重新打开软件后使用“打开下载页”手动下载新版压缩包覆盖。' + [Environment]::NewLine + '日志：' + $LogPath), '清约调试 OS 更新失败') | Out-Null
+  } catch {}
+}
+`;
+}
+
+ipcMain.handle('app:installUpdate', async (event, zipPath) => {
+  if (process.platform !== 'win32') return { ok: false, error: '自动更新仅支持 Windows' };
+  if (!app.isPackaged) return { ok: false, error: '开发模式不支持自动覆盖安装，请用打包版测试自动更新' };
+  const resolved = zipPath ? path.resolve(String(zipPath)) : '';
+  if (!resolved || !fs.existsSync(resolved)) return { ok: false, error: '更新包不存在，可能已被清理' };
+  const downloadsDir = path.resolve(app.getPath('downloads'));
+  const rel = path.relative(downloadsDir, resolved);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return { ok: false, error: '更新包路径不被允许' };
+  if (!/\.zip$/i.test(resolved)) return { ok: false, error: '更新包不是 ZIP 文件' };
+  const appDir = path.dirname(process.execPath);
+  const exeName = path.basename(process.execPath);
+  try {
+    const probe = path.join(appDir, '.update-write-test-' + Date.now());
+    fs.writeFileSync(probe, 'ok');
+    fs.unlinkSync(probe);
+  } catch (_) {
+    return { ok: false, error: '当前软件目录没有写入权限，无法自动替换。请把软件解压到普通文件夹后再试，或使用“打开下载页”手动覆盖更新。' };
+  }
+  try {
+    const tmpRoot = path.join(app.getPath('temp'), 'qingyue-update');
+    fs.mkdirSync(tmpRoot, { recursive: true });
+    const ps1 = path.join(tmpRoot, 'apply-update.ps1');
+    const logPath = path.join(tmpRoot, 'update.log');
+    fs.writeFileSync(ps1, '\ufeff' + buildUpdaterScript({
+      waitPid: process.pid,
+      zipPath: resolved,
+      appDir,
+      exeName,
+      logPath
+    }), 'utf8');
+    try { fs.writeFileSync(logPath, '', 'utf8'); } catch (_) {}
+    // 通过 cmd start 脱离 Electron 进程树，保证主程序退出后更新脚本仍能继续运行
+    const child = spawn('cmd.exe', [
+      '/c', 'start', '""', '/B', 'powershell.exe',
+      '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ps1
+    ], { detached: true, stdio: 'ignore', windowsHide: true, cwd: os.tmpdir() });
+    child.on('error', () => {});
+    child.unref();
+    let ready = false;
+    for (let i = 0; i < 50; i++) {
+      await new Promise(r => setTimeout(r, 120));
+      try {
+        if (fs.existsSync(logPath) && fs.statSync(logPath).size > 0) { ready = true; break; }
+      } catch (_) {}
+    }
+    if (!ready) {
+      return { ok: false, error: '更新程序未能启动（可能被安全软件拦截），请关闭拦截后重试，或使用“打开下载页”手动更新。' };
+    }
+    isQuitting = true;
+    setTimeout(() => { app.quit(); }, 250);
+    return { ok: true, logPath };
+  } catch (e) {
+    return { ok: false, error: '启动更新程序失败：' + ((e && e.message) || e) };
+  }
+});

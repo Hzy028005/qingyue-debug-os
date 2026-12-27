@@ -1,0 +1,32 @@
+# 依赖与打包产物（体积很大，不提交到 Git 仓库）
+node_modules/
+dist/
+shots/
+*.zip
+*.7z
+
+# 日志与进程文件
+*.log
+*.pid
+
+# 调试符号
+*.pdb
+
+# DDU 运行日志（用户本机记录）
+resources/ddu/DDU Logs/
+
+# 本地测试脚本、临时产物与截图
+cdp-test.mjs
+opt-test.ps1
+regtest.ps1
+test-opt-gen.mjs
+test-curves.txt
+cpu-page.png
+extract-zowie.py
+inspect-icc.py
+make-icon.py
+
+# 系统杂项
+.DS_Store
+Thumbs.db
+__pycache__/

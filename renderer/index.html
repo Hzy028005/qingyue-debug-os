@@ -1,0 +1,449 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>清约调试 OS</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-bg">
+    <div class="bg-blob blob-a"></div>
+    <div class="bg-blob blob-b"></div>
+  </div>
+
+  <!-- 自定义标题栏 -->
+  <header class="titlebar">
+    <div class="brand">
+      <div class="brand-logo">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none"><path d="M4 5h16l-5.2 6.2L20 19H4l5.2-7.8L4 5Z" fill="white"/></svg>
+      </div>
+      <span class="brand-name">清约调试 OS</span>
+      <span class="brand-sub">游戏性能调试中心</span>
+      <span class="brand-ver" id="brandVer">v1.1.2</span>
+    </div>
+    <div class="titlebar-right">
+      <div class="device-chip" id="titleDeviceChip">
+        <span class="chip-dot" id="titleDot"></span>
+        <span id="titleDeviceText">正在检测硬件…</span>
+      </div>
+      <div class="win-controls">
+        <button class="win-btn win-btn-settings" id="btnSettings" title="设置" aria-label="设置">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M12 8.6a3.4 3.4 0 1 0 0 6.8 3.4 3.4 0 0 0 0-6.8Z" stroke="currentColor" stroke-width="1.8"/><path d="M19.2 13.2c.1-.4.1-.8.1-1.2s0-.8-.1-1.2l1.8-1.3-1.7-2.9-2.1.8c-.6-.5-1.2-.9-1.9-1.2L15 3.8h-3.4l-.3 2.4c-.7.3-1.3.7-1.9 1.2l-2.1-.8-1.7 2.9 1.8 1.3c-.1.4-.1.8-.1 1.2s0 .8.1 1.2l-1.8 1.3 1.7 2.9 2.1-.8c.6.5 1.2.9 1.9 1.2l.3 2.4H15l.3-2.4c.7-.3 1.3-.7 1.9-1.2l2.1.8 1.7-2.9-1.8-1.3Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>
+        </button>
+        <button class="win-btn" id="btnMin" title="最小化" aria-label="最小化">
+          <svg width="12" height="12" viewBox="0 0 12 12"><path d="M2 6h8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+        </button>
+        <button class="win-btn" id="btnMax" title="最大化" aria-label="最大化">
+          <svg width="12" height="12" viewBox="0 0 12 12"><rect x="2" y="2" width="8" height="8" rx="1.5" stroke="currentColor" stroke-width="1.3" fill="none"/></svg>
+        </button>
+        <button class="win-btn win-close" id="btnClose" title="关闭" aria-label="关闭">
+          <svg width="12" height="12" viewBox="0 0 12 12"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- 主内容 -->
+  <main class="viewport" id="viewport">
+    <!-- ============ 页面 1：驱动 ============ -->
+    <section class="page active" id="page-driver" data-page="driver">
+      <div class="page-head">
+        <div>
+          <h1 class="page-title">显卡驱动</h1>
+          <p class="page-desc">按你的显卡型号匹配三角洲行动口碑最稳的驱动版本，支持下载与清洁安装。</p>
+        </div>
+        <button class="ghost-btn" id="btnRefreshDriver">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v4h-4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          重新检测
+        </button>
+      </div>
+
+      <div class="driver-grid">
+        <!-- 左侧：我的显卡 -->
+        <div class="card gpu-card">
+          <div class="card-top">
+            <span class="eyebrow">我的显卡</span>
+            <span class="pill" id="machineTypePill">检测中</span>
+          </div>
+          <div class="gpu-select-row" id="gpuSelectRow"></div>
+          <div class="gpu-name" id="gpuName">正在读取…</div>
+          <div class="gpu-meta" id="gpuMeta"></div>
+
+          <div class="gpu-stats">
+            <div class="stat">
+              <div class="stat-label">当前驱动</div>
+              <div class="stat-value" id="curDriver">—</div>
+            </div>
+            <div class="stat">
+              <div class="stat-label">驱动日期</div>
+              <div class="stat-value" id="curDriverDate">—</div>
+            </div>
+            <div class="stat">
+              <div class="stat-label">显示输出</div>
+              <div class="stat-value" id="curDisplay">—</div>
+            </div>
+            <div class="stat">
+              <div class="stat-label">显存</div>
+              <div class="stat-value" id="curVram">—</div>
+            </div>
+          </div>
+
+          <div class="series-block">
+            <div class="section-label">选择显卡系列</div>
+            <div class="series-chips" id="seriesChips"></div>
+            <div class="hint-line" id="seriesHint">已根据你的显卡自动匹配</div>
+          </div>
+        </div>
+
+        <!-- 右侧：推荐驱动 -->
+        <div class="reco-card" id="recoCard">
+          <div class="reco-glow"></div>
+          <div class="reco-head">
+            <span class="reco-eyebrow" id="recoLabel">RTX 30 系 · 推荐驱动</span>
+            <span class="reco-tag" id="recoTag">三角洲推荐</span>
+          </div>
+          <div class="reco-version" id="recoVersion">581.08</div>
+          <div class="reco-note" id="recoNote"></div>
+          <div class="reco-warn" id="recoWarn"></div>
+
+          <div class="reco-actions">
+            <button class="btn btn-white" id="btnDownloadInstall">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M12 3v12m0 0l-4.5-4.5M12 15l4.5-4.5M4 19h16" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <span>下载并清洁安装</span>
+            </button>
+            <button class="btn btn-ghost-light" id="btnDownloadOnly">仅下载</button>
+            <button class="btn btn-ghost-light" id="btnCancelDownload" style="display:none">取消下载</button>
+          </div>
+
+          <div class="download-area" id="downloadArea" style="display:none">
+            <div class="download-track"><div class="download-fill" id="downloadFill"></div></div>
+            <div class="download-meta">
+              <span id="downloadStatus">准备下载…</span>
+              <span id="downloadPercent">0%</span>
+            </div>
+          </div>
+
+          <div class="reco-footer">
+            <button class="link-btn light" id="btnPickInstaller">选择本地安装包</button>
+            <span class="dot-sep">·</span>
+            <button class="link-btn light" id="btnOpenDetail">官网详情页</button>
+            <span class="dot-sep">·</span>
+            <button class="link-btn light" id="btnBackupDriver">备用版本 <span id="recoBackup">576.88</span></button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 清洁安装说明 -->
+      <div class="card section-card">
+        <div class="section-head">
+          <div>
+            <div class="eyebrow">清洁安装</div>
+            <h2 class="section-title">三步把旧驱动卸干净</h2>
+          </div>
+          <button class="soft-btn" id="btnDdu">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            启动 DDU 彻底卸载
+          </button>
+        </div>
+        <div class="steps-row">
+          <div class="step-card">
+            <div class="step-num">1</div>
+            <div class="step-title">下载 / 备份</div>
+            <div class="step-text">点击“下载并清洁安装”，安装包会保存到系统下载文件夹；也可以使用自己的安装包。</div>
+          </div>
+          <div class="step-card">
+            <div class="step-num">2</div>
+            <div class="step-title">清洁安装</div>
+            <div class="step-text">程序会以 NVIDIA 安装器的 <code>-clean</code> 参数启动：自动移除旧配置、恢复默认设置，再安装新驱动。</div>
+          </div>
+          <div class="step-card">
+            <div class="step-num">3</div>
+            <div class="step-title">重启 & 验证</div>
+            <div class="step-text">安装完成后重启电脑，再回到这里点“重新检测”确认版本号；遇到顽固残留可用 DDU（需安全模式）。</div>
+          </div>
+        </div>
+        <div class="callout">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M12 8v5m0 3.5v.5M10.3 3.9 2.6 17.2A2 2 0 0 0 4.3 20h15.4a2 2 0 0 0 1.7-2.8L13.7 3.9a2 2 0 0 0-3.4 0Z" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>安装前建议先保存正在做的工作并关闭游戏；如系统开了“自动更新驱动”，装完后在 NVIDIA App 里关闭自动下载，避免被推回新版本。</span>
+        </div>
+      </div>
+
+      <!-- 全系列速查 -->
+      <div class="card section-card">
+        <div class="section-head">
+          <div>
+            <div class="eyebrow">速查表</div>
+            <h2 class="section-title">各系列三角洲行动推荐驱动</h2>
+          </div>
+          <span class="muted-note">已避开旧合集里的 581.80 / 580.97 / 591.86</span>
+        </div>
+        <div class="driver-table" id="driverTable"></div>
+      </div>
+    </section>
+
+    <!-- ============ 页面 2：滤镜 ============ -->
+    <section class="page" id="page-filter" data-page="filter">
+      <div class="page-head">
+        <div>
+          <h1 class="page-title">画面滤镜</h1>
+          <p class="page-desc">实时调节屏幕观感，内置三角洲竞技滤镜与桌面的「卓威 FPS1 · 满帧」ICC 滤镜，也能导入别人调好的预设。</p>
+        </div>
+        <div class="head-actions">
+          <button class="ghost-btn" id="btnAddPreset">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
+            添加他人预设
+          </button>
+          <button class="ghost-btn" id="btnShareFilter">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none"><circle cx="18" cy="5" r="2.6" stroke="currentColor" stroke-width="1.9"/><circle cx="6" cy="12" r="2.6" stroke="currentColor" stroke-width="1.9"/><circle cx="18" cy="19" r="2.6" stroke="currentColor" stroke-width="1.9"/><path d="M8.3 10.7l7.4-4.3M8.3 13.3l7.4 4.3" stroke="currentColor" stroke-width="1.9"/></svg>
+            分享当前预设
+          </button>
+          <button class="ghost-btn" id="btnResetScreen">还原屏幕</button>
+        </div>
+      </div>
+
+      <div class="filter-layout">
+        <!-- 左：预设列表 -->
+        <div class="filter-presets" id="filterPresets"></div>
+
+        <!-- 右：预览与参数 -->
+        <div class="card filter-editor">
+          <div class="preview-wrap">
+            <div class="preview-scene" id="previewScene">
+              <div class="scene-sky"></div>
+              <div class="scene-sun"></div>
+              <div class="scene-mountain m1"></div>
+              <div class="scene-mountain m2"></div>
+              <div class="scene-ground"></div>
+              <div class="scene-building b1"></div>
+              <div class="scene-building b2"></div>
+              <div class="scene-building b3"></div>
+              <div class="scene-crate"></div>
+              <div class="scene-enemy"><div class="enemy-head"></div><div class="enemy-body"></div></div>
+              <div class="scene-crosshair"><i></i><i></i></div>
+              <div class="scene-hud tl">战局 03:42</div>
+              <div class="scene-hud br">弹药 32 / 150</div>
+            </div>
+            <div class="preview-tint" id="previewTint"></div>
+            <div class="preview-badge" id="previewBadge">仿 FPS · 卓威风格</div>
+            <div class="preview-caption">实时预览 · 仅作效果参考，实际以屏幕为准</div>
+          </div>
+
+          <div class="icc-banner" id="iccBanner" style="display:none">
+            <div class="icc-banner-left">
+              <span class="icc-dot"></span>
+              <span><b>ICC 精确曲线模式</b>：正在使用 768 点显卡 LUT，预览与写入均为原版曲线效果。</span>
+            </div>
+            <button class="soft-btn btn-xs" id="btnCurveToParams">转为参数微调</button>
+          </div>
+
+          <div class="sliders" id="filterSliders"></div>
+
+          <div class="filter-actions">
+            <button class="btn btn-primary" id="btnApplyFilter">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M5 13l4 4L19 7" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              应用到屏幕
+            </button>
+            <button class="btn btn-soft" id="btnResetFilter">恢复本预设默认值</button>
+            <button class="btn btn-soft" id="btnSavePreset">保存为我的预设</button>
+            <button class="btn btn-soft" id="btnCopyFilter">复制参数</button>
+            <span class="filter-tip">亮度 / 对比度 / 伽马 / 色温与 ICC 曲线会真实写入显卡 Gamma；饱和度与锐化用于预览和导出参数。</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============ 页面 3：优化 ============ -->
+    <section class="page" id="page-optimize" data-page="optimize">
+      <div class="page-head">
+        <div>
+          <h1 class="page-title">性能优化</h1>
+          <p class="page-desc">关闭拖慢帧率的后台功能，调整系统调度，把硬件性能尽量留给游戏。</p>
+        </div>
+        <button class="ghost-btn" id="btnReloadOpt">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v4h-4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          读取当前状态
+        </button>
+      </div>
+
+      <div class="opt-hero">
+        <div class="opt-hero-left">
+          <div class="opt-hero-eyebrow">一键智能优化</div>
+          <div class="opt-hero-title" id="optHeroTitle">12 项可调优化，为游戏让路</div>
+          <div class="opt-hero-sub" id="optHeroSub">已开启 <b id="optOnCount">0</b> 项 · 每次修改都会经过 UAC 确认，并记录结果。</div>
+        </div>
+        <div class="opt-hero-actions">
+          <button class="btn btn-white" id="btnSmartOpt">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M13 2 4.5 13.5H11L10 22l9-12h-6.5L13 2Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
+            一键优化
+          </button>
+          <button class="btn btn-ghost-light" id="btnRestoreOpt">全部恢复默认</button>
+        </div>
+      </div>
+
+      <div class="opt-toolbar" id="optToolbar">
+        <div class="opt-toolbar-text" id="optDirtyText">当前状态已与系统同步</div>
+        <div class="opt-toolbar-actions">
+          <button class="soft-btn" id="btnDiscardOpt" style="display:none">放弃更改</button>
+          <button class="btn btn-primary btn-sm" id="btnApplyOpt" style="display:none">应用更改</button>
+        </div>
+      </div>
+
+      <div id="optGroups"></div>
+
+      <div class="callout safe">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M12 3l7 3v5c0 4.4-2.9 8.3-7 10-4.1-1.7-7-5.6-7-10V6l7-3Z" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="M9 12l2 2 4-4.5" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <span>安全说明：这里不包含关闭 Defender / 杀毒软件、修改系统激活、超频等高风险项目；临时文件清理也会自动跳过 NVIDIA 着色器缓存（DXCache / GLCache / D3DSCache），避免游戏重新编译着色器造成首局卡顿。</span>
+      </div>
+    </section>
+
+    <!-- ============ 页面 4：预设 ============ -->
+    <section class="page" id="page-presets" data-page="presets">
+      <div class="page-head">
+        <div>
+          <h1 class="page-title">一键预设</h1>
+          <p class="page-desc">把 NVIDIA 驱动配置、屏幕滤镜和系统优化打包成套，一次点击即可进入战斗状态。</p>
+        </div>
+        <button class="ghost-btn" id="btnImportNip">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M12 4v11m0 0 4-4m-4 4-4-4M5 19h14" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          导入自定义 .nip
+        </button>
+      </div>
+
+      <div class="combo-grid" id="comboGrid"></div>
+
+      <div class="section-head standalone">
+        <div>
+          <div class="eyebrow">NVIDIA Profile Inspector</div>
+          <h2 class="section-title">三角洲行动专用驱动预设</h2>
+        </div>
+        <span class="muted-note">仅作用于 deltaforceclient-win64-shipping.exe · 应用需管理员权限</span>
+      </div>
+      <div class="npi-grid" id="npiGrid"></div>
+
+      <div class="callout">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M12 8v5m0 3.5v.5M10.3 3.9 2.6 17.2A2 2 0 0 0 4.3 20h15.4a2 2 0 0 0 1.7-2.8L13.7 3.9a2 2 0 0 0-3.4 0Z" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <span>预设来自你提供的优化合集，不一定适合每一台设备：首次使用建议先在 NVIDIA App 里截图保存当前 3D 设置；应用后在游戏内切换一次分辨率或重启游戏即可生效。</span>
+      </div>
+    </section>
+
+    <!-- ============ 页面 5：CPU 与平台 ============ -->
+    <section class="page" id="page-cpu" data-page="cpu">
+      <div class="page-head">
+        <div>
+          <h1 class="page-title">CPU 与平台优化</h1>
+          <p class="page-desc">调节处理器睿频、核心停泊、前台调度与主板 PCIe / USB 电源策略，减少掉帧和瞬间卡顿。</p>
+        </div>
+        <button class="ghost-btn" id="btnReloadCpu">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v4h-4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          重新检测
+        </button>
+      </div>
+
+      <div class="cpu-hero">
+        <div class="cpu-hero-left">
+          <div class="cpu-hero-eyebrow">处理器调校 · 接通电源生效</div>
+          <div class="cpu-hero-name" id="cpuHeroName">正在读取处理器信息…</div>
+          <div class="cpu-hero-meta" id="cpuHeroMeta"></div>
+          <div class="cpu-hero-chips" id="cpuHeroChips"></div>
+        </div>
+        <div class="cpu-hero-actions">
+          <button class="btn btn-white" id="btnCpuAll">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M13 2 4.5 13.5H11L10 22l9-12h-6.5L13 2Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
+            一键优化 CPU
+          </button>
+          <button class="btn btn-ghost-light" id="btnCpuRestore">恢复 CPU 默认</button>
+        </div>
+      </div>
+
+      <div class="opt-toolbar" id="cpuToolbar">
+        <div class="opt-toolbar-text" id="cpuDirtyText">正在读取 CPU 设置…</div>
+        <div class="opt-toolbar-actions">
+          <button class="soft-btn" id="btnCpuDiscard" style="display:none">放弃更改</button>
+          <button class="btn btn-primary btn-sm" id="btnCpuApply" style="display:none">应用 CPU 更改</button>
+        </div>
+      </div>
+
+      <div id="cpuGroups"></div>
+
+      <!-- 下方：按硬件一键优化 -->
+      <div class="hw-boost-card" id="hwBoostCard">
+        <div class="hw-boost-head">
+          <div>
+            <div class="hw-kicker">按硬件匹配 · 显卡 + CPU + 主板</div>
+            <div class="hw-title">一键优化我的整套配置</div>
+            <div class="hw-sub" id="hwSummary">读取硬件后，会按你的显卡、处理器和主板套用推荐的优化组合。</div>
+          </div>
+          <button class="btn btn-primary" id="btnHwBoost">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M13 2 4.5 13.5H11L10 22l9-12h-6.5L13 2Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
+            一键优化（显卡 + CPU + 主板）
+          </button>
+        </div>
+        <div class="hw-grid" id="hwGrid"></div>
+        <div class="hw-foot-note" id="hwNote">一键优化会开启显卡游戏相关选项与 HAGS、CPU 睿频 / 核心停泊 / 前台调度、主板 PCIe 与 USB 节能关闭；NVIDIA 显卡会同时套用对应系列的 NVIDIA Profile Inspector 预设。需要管理员权限（UAC）。</div>
+      </div>
+
+      <div class="callout safe">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M12 3l7 3v5c0 4.4-2.9 8.3-7 10-4.1-1.7-7-5.6-7-10V6l7-3Z" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="M9 12l2 2 4-4.5" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <span>安全说明：CPU 调校只修改 Windows 电源计划与调度参数，不写入 BIOS、不超频、不调整 CPU 电压；核心停泊关闭和激进睿频可能让待机温度略高，笔记本建议插电使用，不适应可随时点“恢复 CPU 默认”。</span>
+      </div>
+    </section>
+  </main>
+
+  <!-- 底部导航 -->
+  <nav class="bottom-nav" id="bottomNav">
+    <div class="nav-indicator" id="navIndicator"></div>
+    <button class="nav-item active" data-target="driver">
+      <svg width="19" height="19" viewBox="0 0 24 24" fill="none"><rect x="3" y="6" width="18" height="12" rx="2.5" stroke="currentColor" stroke-width="1.9"/><path d="M7 10h5M7 14h3M16.5 10.5v3M15 12h3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+      <span>驱动</span>
+    </button>
+    <button class="nav-item" data-target="filter">
+      <svg width="19" height="19" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="1.9"/><path d="M12 3.5a8.5 8.5 0 0 1 0 17V3.5Z" fill="currentColor"/></svg>
+      <span>滤镜</span>
+    </button>
+    <button class="nav-item" data-target="optimize">
+      <svg width="19" height="19" viewBox="0 0 24 24" fill="none"><path d="M4 17a8 8 0 1 1 16 0" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path d="M12 13l4-3.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="13" r="1.6" fill="currentColor"/></svg>
+      <span>优化</span>
+    </button>
+    <button class="nav-item" data-target="presets">
+      <svg width="19" height="19" viewBox="0 0 24 24" fill="none"><rect x="4" y="4" width="7" height="7" rx="1.8" stroke="currentColor" stroke-width="1.9"/><rect x="13" y="4" width="7" height="7" rx="1.8" stroke="currentColor" stroke-width="1.9"/><rect x="4" y="13" width="7" height="7" rx="1.8" stroke="currentColor" stroke-width="1.9"/><path d="M16.5 13.5v6M13.5 16.5h6" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
+      <span>预设</span>
+    </button>
+    <button class="nav-item" data-target="cpu">
+      <svg width="19" height="19" viewBox="0 0 24 24" fill="none"><rect x="6" y="6" width="12" height="12" rx="2.2" stroke="currentColor" stroke-width="1.9"/><rect x="9.5" y="9.5" width="5" height="5" rx="1" stroke="currentColor" stroke-width="1.6"/><path d="M9 3.2v2.8M15 3.2v2.8M9 18v2.8M15 18v2.8M3.2 9H6M3.2 15H6M18 9h2.8M18 15h2.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+      <span>CPU</span>
+    </button>
+  </nav>
+
+  <!-- Toast 容器 -->
+  <div class="toast-wrap" id="toastWrap"></div>
+
+  <!-- 结果弹窗 -->
+  <div class="modal-mask" id="modalMask">
+    <div class="modal">
+      <div class="modal-head">
+        <div class="modal-icon" id="modalIcon">✓</div>
+        <div>
+          <div class="modal-title" id="modalTitle">完成</div>
+          <div class="modal-sub" id="modalSub"></div>
+        </div>
+      </div>
+      <div class="modal-body" id="modalBody"></div>
+      <div class="modal-foot"><button class="btn btn-primary" id="modalOk">知道了</button></div>
+    </div>
+  </div>
+
+  <!-- 隐藏的 SVG 滤镜：用于 ICC 曲线的精确实时预览 -->
+  <svg width="0" height="0" style="position:absolute;width:0;height:0;overflow:hidden" aria-hidden="true">
+    <filter id="curvePreviewFilter" color-interpolation-filters="sRGB" x="0" y="0" width="100%" height="100%">
+      <feComponentTransfer>
+        <feFuncR id="svfR" type="table" tableValues="" />
+        <feFuncG id="svfG" type="table" tableValues="" />
+        <feFuncB id="svfB" type="table" tableValues="" />
+      </feComponentTransfer>
+    </filter>
+  </svg>
+
+  <script src="app.js"></script>
+</body>
+</html>
