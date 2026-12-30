@@ -18,6 +18,8 @@ contextBridge.exposeInMainWorld('api', {
   importFilterFile: () => ipcRenderer.invoke('filter:importPresetFile'),
   getOptState: () => ipcRenderer.invoke('optimize:getState'),
   applyOptimize: (selection) => ipcRenderer.invoke('optimize:apply', selection),
+  applySlimSystem: () => ipcRenderer.invoke('optimize:applySlim'),
+  restoreSlimSystem: () => ipcRenderer.invoke('optimize:restoreSlim'),
   minimize: () => ipcRenderer.invoke('window:minimize'),
   toggleMaximize: () => ipcRenderer.invoke('window:toggleMaximize'),
   closeWindow: () => ipcRenderer.invoke('window:close'),

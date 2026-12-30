@@ -328,6 +328,26 @@ code { font-family: "Cascadia Code", Consolas, monospace; font-size: 11.5px; bac
 .opt-item[data-on="true"] .switch { background: linear-gradient(135deg, #ff8a2a, #ff5a00); }
 .opt-item[data-on="true"] .switch::after { transform: translateX(18px); }
 
+.slim-card {
+  margin-top: 16px; border-radius: var(--radius-xl); padding: 18px 20px 15px; color: #fff;
+  background: linear-gradient(135deg, #14161d 0%, #222735 56%, #3a2a21 100%);
+  box-shadow: 0 12px 28px rgba(20, 22, 30, 0.18); position: relative; overflow: hidden;
+}
+.slim-card::before { content: ""; position: absolute; width: 320px; height: 320px; right: -80px; top: -190px; border-radius: 50%; background: radial-gradient(circle, rgba(255, 130, 40, 0.3), transparent 68%); pointer-events: none; }
+.slim-head { display: flex; align-items: flex-start; gap: 13px; position: relative; z-index: 1; }
+.slim-icon { width: 42px; height: 42px; border-radius: 13px; flex: none; display: flex; align-items: center; justify-content: center; background: rgba(255, 138, 42, 0.16); color: #ffb37a; border: 1px solid rgba(255, 138, 42, 0.24); }
+.slim-info { flex: 1; min-width: 0; }
+.slim-kicker { font-size: 11px; font-weight: 650; letter-spacing: 0.5px; color: #ffb37a; }
+.slim-title { font-size: 16.5px; font-weight: 720; margin-top: 4px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.slim-desc { font-size: 11.9px; line-height: 1.6; color: rgba(255, 255, 255, 0.72); margin-top: 5px; }
+.slim-actions { display: flex; gap: 8px; flex: none; align-items: center; }
+.slim-actions .btn-primary { height: 34px; padding: 0 15px; border-radius: 11px; font-size: 12.5px; box-shadow: 0 6px 16px rgba(255, 100, 0, 0.28); }
+.slim-actions .btn-soft { background: rgba(255, 255, 255, 0.12); color: rgba(255, 255, 255, 0.9); }
+.slim-actions .btn-soft:hover { background: rgba(255, 255, 255, 0.2); }
+.slim-meta { position: relative; z-index: 1; font-size: 11px; color: rgba(255, 255, 255, 0.52); line-height: 1.5; margin: 11px 0 0 55px; }
+.slim-card .opt-badge { background: rgba(255, 255, 255, 0.12); color: rgba(255, 255, 255, 0.75); }
+.slim-card .opt-badge.hot { background: rgba(255, 138, 42, 0.22); color: #ffc38f; }
+
 /* ---------- 页面 4：预设 ---------- */
 .combo-grid { display: grid; grid-template-columns: 1.25fr 1fr; gap: 16px; }
 .combo-card {
@@ -570,4 +590,6 @@ textarea.modal-input { min-height: 86px; line-height: 1.55; font-family: inherit
 @media (max-width: 1120px) {
   .hw-grid { grid-template-columns: 1fr; }
   .hw-boost-head { flex-direction: column; align-items: flex-start; }
+  .slim-head { flex-wrap: wrap; }
+  .slim-actions { margin-left: 55px; }
 }

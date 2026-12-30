@@ -942,6 +942,207 @@ const CPU_OPT_DEFS = {
   cpu_usb: { label: '关闭 USB 选择性暂停', scope: 'board' }
 };
 
+// ---------------------------------------------------------------------------
+// 系统精简（思路参考 MqtOS：清理后台服务 / 遥测 / 计划任务，可一键还原）
+// ---------------------------------------------------------------------------
+const SLIM_SERVICES = [
+  'DiagTrack',          // 连接用户体验与遥测
+  'dmwappushservice',   // WAP 推送消息路由（遥测）
+  'WerSvc',             // Windows 错误报告
+  'MapsBroker',         // 离线地图管理器
+  'RemoteRegistry',     // 远程注册表
+  'Fax',                // 传真
+  'RetailDemo',         // 零售演示模式
+  'Ndu'                 // Windows 网络数据使用监控（常见内存占用来源）
+];
+
+const SLIM_TASKS = [
+  { path: '\\Microsoft\\Windows\\Application Experience\\', name: 'ProgramDataUpdater' },
+  { path: '\\Microsoft\\Windows\\Application Experience\\', name: 'Microsoft Compatibility Appraiser' },
+  { path: '\\Microsoft\\Windows\\Customer Experience Improvement Program\\', name: 'Consolidator' },
+  { path: '\\Microsoft\\Windows\\Customer Experience Improvement Program\\', name: 'UsbCeip' },
+  { path: '\\Microsoft\\Windows\\Autochk\\', name: 'Proxy' },
+  { path: '\\Microsoft\\Windows\\Feedback\\Siuf\\', name: 'DmClient' },
+  { path: '\\Microsoft\\Windows\\Feedback\\Siuf\\', name: 'DmClientOnScenarioDownload' },
+  { path: '\\Microsoft\\Windows\\Windows Error Reporting\\', name: 'QueueReporting' },
+  { path: '\\Microsoft\\Windows\\DiskDiagnostic\\', name: 'Microsoft-Windows-DiskDiagnosticDataCollector' }
+];
+
+const SLIM_REGS = [
+  { path: 'HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection', name: 'AllowTelemetry', value: 0 },
+  { path: 'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\DataCollection', name: 'AllowTelemetry', value: 0 },
+  { path: 'HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\CloudContent', name: 'DisableWindowsConsumerFeatures', value: 1 },
+  { path: 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\BackgroundAccessApplications', name: 'GlobalUserDisabled', value: 1 },
+  { path: 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager', name: 'SilentInstalledAppsEnabled', value: 0 },
+  { path: 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager', name: 'SystemPaneSuggestionsEnabled', value: 0 },
+  { path: 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\UserProfileEngagement', name: 'ScoobeSystemSettingEnabled', value: 0 }
+];
+
+function psQuote(s) {
+  return "'" + String(s == null ? '' : s).replace(/'/g, "''") + "'";
+}
+
+function buildSlimScript(mode, backupPath, outFile) {
+  const svcList = SLIM_SERVICES.map(n => psQuote(n)).join(',');
+  const taskDefs = SLIM_TASKS.map(t => `@{ path=${psQuote(t.path)}; name=${psQuote(t.name)} }`).join(',');
+  const regDefs = SLIM_REGS.map(r => `@{ path=${psQuote(r.path)}; name=${psQuote(r.name)}; value=${Number(r.value)} }`).join(',');
+  const outQ = psQuote(outFile);
+  const backupQ = psQuote(backupPath);
+  if (mode === 'restore') {
+    return String.raw`
+$ErrorActionPreference = 'SilentlyContinue'
+$log = New-Object System.Collections.ArrayList
+function AddLog([string]$s) { [void]$log.Add($s) }
+$backupPath = ${backupQ}
+try {
+  $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+  if (-not $isAdmin) { throw '需要管理员权限才能还原系统精简' }
+  if (-not (Test-Path -LiteralPath $backupPath)) { throw '未找到系统精简备份（可能尚未执行过一键精简）' }
+  $backup = Get-Content -LiteralPath $backupPath -Raw -Encoding UTF8 | ConvertFrom-Json
+  $svcCount = 0
+  foreach ($svc in @($backup.services)) {
+    if (-not $svc -or -not $svc.name) { continue }
+    $name = [string]$svc.name
+    if (-not (Get-Service -Name $name -ErrorAction SilentlyContinue)) { continue }
+    $start = [int]$svc.start
+    $delayed = [int]$svc.delayed
+    if ($start -eq 2) {
+      if ($delayed -eq 1) { sc.exe config $name start= delayed-auto | Out-Null }
+      else { sc.exe config $name start= auto | Out-Null }
+    } elseif ($start -eq 3) {
+      sc.exe config $name start= demand | Out-Null
+    } elseif ($start -eq 4) {
+      sc.exe config $name start= disabled | Out-Null
+    }
+    if ($svc.wasRunning -and $start -ne 4) { Start-Service -Name $name -ErrorAction SilentlyContinue }
+    $svcCount++
+  }
+  AddLog ('已还原 ' + $svcCount + ' 个后台服务的原始启动方式')
+  $taskCount = 0
+  foreach ($t in @($backup.tasks)) {
+    if (-not $t -or -not $t.name) { continue }
+    if ($t.enabled) {
+      Enable-ScheduledTask -TaskPath ([string]$t.path) -TaskName ([string]$t.name) -ErrorAction SilentlyContinue | Out-Null
+    }
+    $taskCount++
+  }
+  AddLog ('已恢复 ' + $taskCount + ' 个计划任务')
+  $regCount = 0
+  foreach ($r in @($backup.regs)) {
+    if (-not $r -or -not $r.name) { continue }
+    $path = [string]$r.path
+    $name = [string]$r.name
+    if ($r.exists) {
+      if (-not (Test-Path $path)) { New-Item -Path $path -Force | Out-Null }
+      if ($null -ne $r.value) {
+        New-ItemProperty -Path $path -Name $name -Value ([int]$r.value) -PropertyType DWord -Force | Out-Null
+      }
+    } else {
+      Remove-ItemProperty -Path $path -Name $name -ErrorAction SilentlyContinue
+    }
+    $regCount++
+  }
+  AddLog ('已还原 ' + $regCount + ' 项遥测与后台策略')
+  Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue
+  $res = @{ ok = $true; log = $log }
+} catch {
+  $res = @{ ok = $false; error = $_.Exception.Message; log = $log }
+}
+$res | ConvertTo-Json -Depth 4 -Compress | Out-File -FilePath ${outQ} -Encoding utf8
+`;
+  }
+  return String.raw`
+$ErrorActionPreference = 'SilentlyContinue'
+$log = New-Object System.Collections.ArrayList
+function AddLog([string]$s) { [void]$log.Add($s) }
+function RegDword([string]$path, [string]$name, $value) {
+  if (-not (Test-Path $path)) { New-Item -Path $path -Force | Out-Null }
+  New-ItemProperty -Path $path -Name $name -Value $value -PropertyType DWord -Force | Out-Null
+}
+function RegGet([string]$path, [string]$name) {
+  try {
+    $v = (Get-ItemProperty -Path $path -Name $name -ErrorAction Stop).$name
+    return @{ exists = $true; value = $v }
+  } catch {
+    return @{ exists = $false; value = $null }
+  }
+}
+$svcNames = @(${svcList})
+$taskDefs = @(${taskDefs})
+$regDefs = @(${regDefs})
+$backupPath = ${backupQ}
+try {
+  $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+  if (-not $isAdmin) { throw '需要管理员权限才能精简系统' }
+  $backup = $null
+  if (Test-Path -LiteralPath $backupPath) {
+    try { $backup = Get-Content -LiteralPath $backupPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $backup = $null }
+  }
+  if (-not $backup -or -not $backup.services) {
+    $svcBackup = @()
+    foreach ($n in $svcNames) {
+      $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\' + $n
+      $startInfo = RegGet $key 'Start'
+      if (-not $startInfo.exists) { continue }
+      $delayedInfo = RegGet $key 'DelayedAutostart'
+      $s = Get-Service -Name $n -ErrorAction SilentlyContinue
+      $svcBackup += @{
+        name = $n
+        start = [int]$startInfo.value
+        delayed = if ($delayedInfo.exists) { [int]$delayedInfo.value } else { 0 }
+        wasRunning = [bool]($s -and $s.Status -eq 'Running')
+      }
+    }
+    $taskBackup = @()
+    foreach ($t in $taskDefs) {
+      $task = Get-ScheduledTask -TaskPath $t.path -TaskName $t.name -ErrorAction SilentlyContinue
+      if ($task) {
+        $taskBackup += @{ path = $t.path; name = $t.name; enabled = ([string]$task.State -ne 'Disabled') }
+      }
+    }
+    $regBackup = @()
+    foreach ($r in $regDefs) {
+      $got = RegGet $r.path $r.name
+      $regBackup += @{ path = $r.path; name = $r.name; exists = [bool]$got.exists; value = $got.value }
+    }
+    $backup = @{ createdAt = (Get-Date).ToString('s'); services = $svcBackup; tasks = $taskBackup; regs = $regBackup }
+    $backupDir = Split-Path -Parent $backupPath
+    if ($backupDir -and -not (Test-Path -LiteralPath $backupDir)) { New-Item -ItemType Directory -Path $backupDir -Force | Out-Null }
+    $backup | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $backupPath -Encoding UTF8
+    AddLog '已备份精简前的服务、计划任务与注册表状态，可随时一键还原'
+  }
+
+  $svcDone = 0
+  foreach ($n in $svcNames) {
+    $s = Get-Service -Name $n -ErrorAction SilentlyContinue
+    if (-not $s) { continue }
+    Stop-Service -Name $n -Force -ErrorAction SilentlyContinue
+    Set-Service -Name $n -StartupType Disabled -ErrorAction SilentlyContinue
+    $svcDone++
+  }
+  AddLog ('已关闭 ' + $svcDone + ' 个非必要后台服务（遥测 / 错误报告 / 地图 / 传真 / 远程注册表 / Ndu）')
+
+  $taskDone = 0
+  foreach ($t in $taskDefs) {
+    $task = Get-ScheduledTask -TaskPath $t.path -TaskName $t.name -ErrorAction SilentlyContinue
+    if ($task) {
+      Disable-ScheduledTask -TaskPath $t.path -TaskName $t.name -ErrorAction SilentlyContinue | Out-Null
+      $taskDone++
+    }
+  }
+  AddLog ('已停用 ' + $taskDone + ' 个遥测与后台维护计划任务')
+
+  foreach ($r in $regDefs) { RegDword $r.path $r.name $r.value }
+  AddLog '已关闭系统遥测、后台应用与开始菜单推广推荐'
+  AddLog '未改动 Defender、Windows Update、音频、蓝牙、打印与网络驱动，可随时点“还原精简”恢复'
+  $res = @{ ok = $true; log = $log }
+} catch {
+  $res = @{ ok = $false; error = $_.Exception.Message; log = $log }
+}
+$res | ConvertTo-Json -Depth 4 -Compress | Out-File -FilePath ${outQ} -Encoding utf8
+`;
+}
+
 function buildOptimizeScript(selection) {
   // selection: [{id, enabled}]
   return `
@@ -1170,7 +1371,11 @@ function PVal($sub, $setting, $default = 0) {
   $p = 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Power\\User\\PowerSchemes\\' + $schemeGuid + '\\' + $sub + '\\' + $setting
   return (D $p 'ACSettingIndex' $default)
 }
+$slimSvc = @('DiagTrack','dmwappushservice','WerSvc','MapsBroker','RemoteRegistry','Fax','RetailDemo','Ndu')
+$slimOff = 0
+foreach ($sn in $slimSvc) { if (SvcDisabled $sn) { $slimOff++ } }
 $state = @{
+  system_slim = ($slimOff -ge ($slimSvc.Count - 1))
   gamemode = ((D 'HKCU:\\Software\\Microsoft\\GameBar' 'GameModeEnabled' 1) -eq 1)
   gamebar_dvr = ((D 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\GameDVR' 'AppCaptureEnabled' 1) -eq 0)
   hags = ((D 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers' 'HwSchMode' 2) -eq 2)
@@ -1243,6 +1448,53 @@ function buildOptimizeScript2(selectionJson, outFile) {
       `$selection = ConvertFrom-Json '${selectionJson}'\nfunction IsEnabled($id) {\n  return (@($selection | Where-Object { $_.id -eq $id -and $_.enabled })).Count -gt 0\n}`)
     .replace('__OUTFILE__', outFile);
 }
+
+async function runElevatedOptimizeScript(script, tag) {
+  const tmpDir = path.join(os.tmpdir(), 'framex-opt');
+  fs.mkdirSync(tmpDir, { recursive: true });
+  const stamp = `${tag}-${Date.now()}`;
+  const ps1 = path.join(tmpDir, `apply-${stamp}.ps1`);
+  const outFile = path.join(tmpDir, `result-${stamp}.json`);
+  fs.writeFileSync(ps1, '\ufeff' + script.replace(/__OUTFILE__/g, outFile.replace(/'/g, "''")), 'utf8');
+  const launcher = `
+$ErrorActionPreference='Stop'
+try {
+  $args = @('-NoProfile','-ExecutionPolicy','Bypass','-File','"${ps1.replace(/'/g, "''")}"')
+  $p = Start-Process powershell.exe -ArgumentList $args -Verb RunAs -Wait -PassThru -WindowStyle Hidden
+  [PSCustomObject]@{ ok=$true; pid=$p.Id } | ConvertTo-Json -Compress
+} catch {
+  [PSCustomObject]@{ ok=$false; error=$_.Exception.Message } | ConvertTo-Json -Compress
+}
+`;
+  const res = await runPS(launcher, 120000);
+  const launchResult = parseJsonOutput(res, null);
+  if (!launchResult || !launchResult.ok) {
+    const em = (launchResult && launchResult.error) || res.stderr || res.stdout || '未知错误';
+    return { ok: false, error: /cancel/i.test(em) ? '已取消 UAC 提权，未做任何修改' : ('执行失败：' + em) };
+  }
+  if (fs.existsSync(outFile)) {
+    const text = fs.readFileSync(outFile, 'utf8').replace(/^\uFEFF/, '').trim();
+    const parsed = parseJsonOutput({ stdout: text }, null);
+    if (parsed) return parsed;
+  }
+  return { ok: false, error: '未收到精简脚本结果（可能被安全软件拦截）' };
+}
+
+ipcMain.handle('optimize:applySlim', async () => {
+  const backupPath = path.join(app.getPath('userData'), 'slim-backup.json');
+  fs.mkdirSync(path.dirname(backupPath), { recursive: true });
+  const outFile = '__OUTFILE__';
+  const script = buildSlimScript('apply', backupPath, outFile);
+  return runElevatedOptimizeScript(script, 'slim');
+});
+
+ipcMain.handle('optimize:restoreSlim', async () => {
+  const backupPath = path.join(app.getPath('userData'), 'slim-backup.json');
+  fs.mkdirSync(path.dirname(backupPath), { recursive: true });
+  const outFile = '__OUTFILE__';
+  const script = buildSlimScript('restore', backupPath, outFile);
+  return runElevatedOptimizeScript(script, 'slim-restore');
+});
 
 // ---------------------------------------------------------------------------
 // window controls

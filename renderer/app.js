@@ -103,7 +103,7 @@
     seriesManual: false,
     download: { id: null, busy: false, mode: null, version: null, path: null },
     filter: { key: 'fps', params: null, dirtyCustom: false, curves: null, presets: [], customPresets: [] },
-    opt: { saved: {}, pending: {}, dirty: false, busy: false, loaded: false },
+    opt: { saved: {}, pending: {}, dirty: false, busy: false, loaded: false, slim: false, slimBusy: false, slimAction: '' },
     cpu: { saved: {}, pending: {}, dirty: false, busy: false, loaded: false, hwBusy: false },
     comboBusy: false
   };
@@ -952,6 +952,7 @@
   async function reloadOptState(render = true) {
     const res = await api.getOptState();
     const fresh = optStateFromApi(res && res.state);
+    state.opt.slim = !!(res && res.state && res.state.system_slim);
     if (!state.opt.loaded) {
       state.opt.saved = { ...fresh };
       state.opt.pending = { ...fresh };
@@ -1017,9 +1018,13 @@
       text.classList.remove('dirty');
     }
     $('#btnApplyOpt').style.display = dirtyCount > 0 ? 'inline-flex' : 'none';
-    $('#btnApplyOpt').disabled = state.opt.busy;
+    const anyBusy = state.opt.busy || state.opt.slimBusy;
+    $('#btnApplyOpt').disabled = anyBusy;
     $('#btnApplyOpt').textContent = state.opt.busy ? '正在应用…' : `应用更改（${dirtyCount}）`;
     $('#btnDiscardOpt').style.display = dirtyCount > 0 ? 'inline-flex' : 'none';
+    $('#btnSmartOpt').disabled = anyBusy;
+    $('#btnRestoreOpt').disabled = anyBusy;
+    $('#btnReloadOpt').disabled = anyBusy;
     $$('#optGroups .opt-item').forEach(el => {
       const id = el.dataset.id;
       const on = !!state.opt.pending[id];
@@ -1027,10 +1032,104 @@
       const dirty = on !== !!state.opt.saved[id];
       el.classList.toggle('pending-on', dirty && on);
     });
+    updateSlimUI();
+  }
+
+  function updateSlimUI() {
+    const on = !!state.opt.slim;
+    const busy = state.opt.busy || state.opt.slimBusy;
+    const badge = $('#slimStateBadge');
+    if (badge) {
+      badge.textContent = on ? '已精简' : '未精简';
+      badge.className = 'opt-badge' + (on ? ' hot' : '');
+    }
+    const text = $('#slimStateText');
+    if (text) {
+      if (state.opt.slimBusy) text.textContent = state.opt.slimAction === 'restore' ? '正在等待管理员授权（请在弹出的 UAC 窗口点击“是”）…' : '正在等待管理员授权（请在弹出的 UAC 窗口点击“是”）…';
+      else if (state.opt.busy) text.textContent = '正在应用其他优化，请稍候…';
+      else if (on) text.textContent = '系统精简已开启：后台遥测、错误报告、冗余计划任务与推广推荐已关闭，可随时点击“还原精简”恢复。';
+      else text.textContent = '尚未精简。首次执行会自动备份原始服务与计划任务状态，可随时一键还原。';
+    }
+    const applyBtn = $('#btnSlimApply');
+    if (applyBtn) {
+      applyBtn.disabled = busy || on;
+      applyBtn.textContent = state.opt.slimBusy && state.opt.slimAction === 'apply' ? '正在精简…' : (on ? '已精简' : '一键精简系统');
+    }
+    const restoreBtn = $('#btnSlimRestore');
+    if (restoreBtn) {
+      restoreBtn.disabled = busy || !on;
+      restoreBtn.textContent = state.opt.slimBusy && state.opt.slimAction === 'restore' ? '正在还原…' : '还原精简';
+    }
+  }
+
+  async function applySlimSystem() {
+    if (state.opt.busy || state.opt.slimBusy) return;
+    state.opt.slimBusy = true;
+    state.opt.slimAction = 'apply';
+    updateOptToolbar();
+    const res = await api.applySlimSystem();
+    state.opt.slimBusy = false;
+    state.opt.slimAction = '';
+    if (res && res.ok) {
+      state.opt.loaded = false;
+      await reloadOptState(true);
+      openModal({
+        icon: '✓',
+        title: '系统精简完成',
+        sub: '后台遥测、冗余服务与计划任务已关闭，部分项目重启后更彻底',
+        html: optLogHtml(res.log),
+        actions: [{ label: '知道了', cls: 'btn-primary' }]
+      });
+      toast('系统精简完成', 'success');
+    } else {
+      await reloadOptState(true);
+      const msg = (res && res.error) || '系统精简失败';
+      toast(msg, 'error');
+      openModal({
+        icon: '!',
+        title: '系统精简未完成',
+        sub: '未做任何不可恢复的修改',
+        html: `<div>${esc(msg)}</div><div class="modal-hint">如果取消了管理员授权，请重新点击“一键精简系统”并在 UAC 窗口选择“是”。</div>`,
+        actions: [{ label: '知道了', cls: 'btn-primary' }]
+      });
+    }
+  }
+
+  async function restoreSlimSystem() {
+    if (state.opt.busy || state.opt.slimBusy) return;
+    state.opt.slimBusy = true;
+    state.opt.slimAction = 'restore';
+    updateOptToolbar();
+    const res = await api.restoreSlimSystem();
+    state.opt.slimBusy = false;
+    state.opt.slimAction = '';
+    if (res && res.ok) {
+      state.opt.loaded = false;
+      await reloadOptState(true);
+      openModal({
+        icon: '↺',
+        title: '系统精简已还原',
+        sub: '后台服务、计划任务与遥测设置已恢复到精简前状态',
+        html: optLogHtml(res.log),
+        actions: [{ label: '知道了', cls: 'btn-primary' }]
+      });
+      toast('系统精简已还原', 'success');
+    } else {
+      await reloadOptState(true);
+      const msg = (res && res.error) || '还原精简失败';
+      toast(msg, 'error');
+      openModal({
+        icon: '!',
+        title: '还原精简未完成',
+        sub: '请确认已允许管理员权限',
+        html: `<div>${esc(msg)}</div>`,
+        actions: [{ label: '知道了', cls: 'btn-primary' }]
+      });
+    }
   }
 
   function toggleOpt(id) {
-    if (state.opt.busy) return;
+    if (state.opt.busy || state.opt.slimBusy) return;
     state.opt.pending[id] = !state.opt.pending[id];
     // 局部更新该项，避免整页重绘带来的闪动
     const el = document.querySelector(`.opt-item[data-id="${id}"]`);
@@ -1066,7 +1165,7 @@
   }
 
   async function applyOptSelection(selMap, quiet = false) {
-    if (state.opt.busy) return { ok: false };
+    if (state.opt.busy || state.opt.slimBusy) return { ok: false };
     state.opt.busy = true;
     updateOptToolbar();
     $('#btnSmartOpt').disabled = true;
@@ -1082,6 +1181,7 @@
       // 重新读取真实系统状态
       const freshRes = await api.getOptState();
       state.opt.saved = optStateFromApi(freshRes && freshRes.state);
+      state.opt.slim = !!(freshRes && freshRes.state && freshRes.state.system_slim);
       state.opt.pending = { ...state.opt.saved };
       state.opt.dirty = false;
       renderOptUI();
@@ -1116,7 +1216,7 @@
       icon: '↺',
       title: '恢复全部默认设置',
       sub: '将关闭所有清约调试 OS 优化项并还原 Windows 默认值',
-      html: '<div>会恢复游戏模式、Game DVR、HAGS、电源计划、鼠标加速、多媒体调度、Xbox 服务、SysMain、搜索索引、进程优先级与透明效果的系统默认状态。需要管理员权限。</div>',
+      html: '<div>会恢复游戏模式、Game DVR、HAGS、电源计划、鼠标加速、多媒体调度、Xbox 服务、SysMain、搜索索引、进程优先级与透明效果的系统默认状态。需要管理员权限。</div><div class="modal-hint">系统精简不包含在这 12 项内；如需恢复，请在下方“一键精简系统”卡片中点击“还原精简”。</div>',
       actions: [
         { label: '取消', cls: 'btn-soft' },
         { label: '恢复默认', cls: 'btn-primary', onClick: () => {
@@ -1140,6 +1240,33 @@
     state.opt.dirty = false;
     await reloadOptState(true);
     toast('已重新读取系统状态');
+  });
+  $('#btnSlimApply').addEventListener('click', () => {
+    if (state.opt.slim) { toast('系统精简已开启，可随时点击“还原精简”恢复'); return; }
+    openModal({
+      icon: '✦',
+      title: '一键精简系统',
+      sub: '关闭非必要后台服务、遥测与计划任务，把资源留给游戏',
+      html: `<div>会精简：诊断遥测、错误报告、离线地图、传真、远程注册表、Ndu 网络监控，以及遥测计划和开始菜单推广推荐。</div>
+        <div class="modal-hint">首次执行会自动备份原始状态；不会关闭 Defender、Windows Update、音频、蓝牙、打印和网络驱动，可随时点“还原精简”恢复。需要管理员权限（UAC）。</div>`,
+      actions: [
+        { label: '取消', cls: 'btn-soft' },
+        { label: '开始精简', cls: 'btn-primary', onClick: () => applySlimSystem() }
+      ]
+    });
+  });
+  $('#btnSlimRestore').addEventListener('click', () => {
+    if (!state.opt.slim) { toast('当前没有已开启的系统精简'); return; }
+    openModal({
+      icon: '↺',
+      title: '还原系统精简',
+      sub: '将恢复精简前的后台服务、计划任务与遥测设置',
+      html: '<div>会按照首次精简时保存的备份还原服务启动方式、计划任务和注册表项；不会影响你已应用的其他 12 项优化或 CPU / 平台调校。需要管理员权限。</div>',
+      actions: [
+        { label: '取消', cls: 'btn-soft' },
+        { label: '还原精简', cls: 'btn-primary', onClick: () => restoreSlimSystem() }
+      ]
+    });
   });
 
   // ------------------------------------------------------------------
@@ -1245,7 +1372,7 @@
   }
 
   async function applyCpuSelection(cpuSelMap, quiet = false) {
-    if (state.cpu.busy || state.cpu.hwBusy) return { ok: false };
+    if (state.cpu.busy || state.cpu.hwBusy || state.opt.slimBusy) return { ok: false };
     state.cpu.busy = true;
     updateCpuToolbar();
     // 先读取系统真实状态，避免只应用 CPU 设置时把原有 12 项系统优化复位
@@ -1260,6 +1387,7 @@
       const freshRes = await api.getOptState();
       const fs = freshRes && freshRes.state;
       state.opt.saved = optStateFromApi(fs);
+      state.opt.slim = !!(fs && fs.system_slim);
       state.opt.pending = { ...state.opt.saved };
       state.opt.dirty = false;
       renderOptUI();
@@ -1372,7 +1500,7 @@
   }
 
   async function runHardwareBoost() {
-    if (state.cpu.hwBusy || state.cpu.busy || state.opt.busy) return;
+    if (state.cpu.hwBusy || state.cpu.busy || state.opt.busy || state.opt.slimBusy) return;
     state.cpu.hwBusy = true;
     const btn = $('#btnHwBoost');
     const oldHtml = btn ? btn.innerHTML : '';
@@ -1391,7 +1519,7 @@
     if (optRes && optRes.ok) {
       const freshRes = await api.getOptState();
       const fs = freshRes && freshRes.state;
-      state.opt.saved = optStateFromApi(fs); state.opt.pending = { ...state.opt.saved }; state.opt.dirty = false; renderOptUI();
+      state.opt.saved = optStateFromApi(fs); state.opt.slim = !!(fs && fs.system_slim); state.opt.pending = { ...state.opt.saved }; state.opt.dirty = false; renderOptUI();
       state.cpu.saved = cpuStateFromApi(fs); state.cpu.pending = { ...state.cpu.saved }; state.cpu.dirty = false; state.cpu.loaded = true;
       renderCpuUI(); renderCpuHero();
       const isNv = isNvidia(state.detectedSeries || state.series);
@@ -1478,7 +1606,7 @@
   // ------------------------------------------------------------------
   // Settings modal (auto start / tray / update check)
   // ------------------------------------------------------------------
-  let currentAppVersion = '1.1.3';
+  let currentAppVersion = '1.1.4';
 
   function fmtUpdateSize(n) {
     if (!n) return '0 MB';
