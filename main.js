@@ -83,6 +83,34 @@ function applyAutoStart(enabled) {
   } catch (_) { return false; }
 }
 
+// 安装版在自动更新替换程序目录后，同步“Windows 设置 → 应用”里的版本号和图标信息
+function syncInstalledAppRegistry() {
+  if (process.platform !== 'win32' || !app.isPackaged) return;
+  try {
+    const regKey = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\QingyueDebugOS';
+    let out = '';
+    try {
+      out = execFileSync('reg.exe', ['query', regKey, '/v', 'InstallLocation'], { encoding: 'utf8', windowsHide: true, timeout: 3000 });
+    } catch (_) { return; }
+    const m = out.match(/InstallLocation\s+REG_SZ\s+(.+)/i);
+    if (!m) return;
+    const installedDir = path.resolve(m[1].trim().replace(/^"|"$/g, ''));
+    const exeDir = path.resolve(path.dirname(process.execPath));
+    if (installedDir.toLowerCase() !== exeDir.toLowerCase()) return;
+    const uninstaller = path.join(exeDir, '卸载 清约调试 OS.exe');
+    const setValue = (name, data) => {
+      try {
+        execFileSync('reg.exe', ['add', regKey, '/v', name, '/t', 'REG_SZ', '/d', data, '/f'], { windowsHide: true, timeout: 3000 });
+      } catch (_) {}
+    };
+    setValue('DisplayVersion', app.getVersion());
+    setValue('DisplayIcon', `"${process.execPath}",0`);
+    setValue('InstallLocation', exeDir);
+    setValue('UninstallString', `"${uninstaller}"`);
+    setValue('QuietUninstallString', `"${uninstaller}"`);
+  } catch (_) {}
+}
+
 function showMainWindow() {
   if (!app.isReady()) return;
   if (!mainWindow || mainWindow.isDestroyed()) createWindow();
@@ -163,6 +191,7 @@ function createWindow() {
 app.whenReady().then(() => {
   app.setAppUserModelId('com.qingyue.debugos');
   loadAppSettings();
+  syncInstalledAppRegistry();
   syncTray();
   createWindow();
   setTimeout(cleanupCurrentVersionPackages, 1500);
@@ -1778,6 +1807,24 @@ ipcMain.handle('app:openExternal', (e, url) => {
 ipcMain.handle('app:openPath', (e, p) => {
   if (typeof p === 'string' && fs.existsSync(p)) shell.openPath(p);
 });
+ipcMain.handle('app:uninstall', async () => {
+  try {
+    const exeDir = path.dirname(process.execPath);
+    const candidates = [
+      path.join(exeDir, '卸载 清约调试 OS.exe'),
+      path.join(process.env.LOCALAPPDATA || '', 'Programs', 'QingyueDebugOS', '卸载 清约调试 OS.exe')
+    ];
+    for (const p of candidates) {
+      if (p && fs.existsSync(p)) {
+        const err = await shell.openPath(p);
+        return err ? { ok: false, error: err } : { ok: true, path: p };
+      }
+    }
+    return { ok: false, error: '未找到卸载程序，请到 Windows 设置 → 应用 → 已安装的应用 中卸载' };
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+});
 ipcMain.handle('app:getDownloads', () => app.getPath('downloads'));
 ipcMain.handle('app:copyText', (e, text) => {
   try { clipboard.writeText(String(text == null ? '' : text)); return { ok: true }; }
@@ -2057,6 +2104,7 @@ ipcMain.handle('app:checkUpdate', async (event, overrideUrl) => {
 // ---------------------------------------------------------------------------
 
 const UPDATE_ID = 'app-update';
+let updateCancelRequested = false;
 function sendUpdateProgress(payload) {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('update:progress', payload);
 }
@@ -2083,6 +2131,86 @@ function sha256File(file) {
     fs.closeSync(fd);
   }
   return h.digest('hex');
+}
+
+const UPDATE_MIRRORS = [
+  { name: 'ghfast.top', prefix: 'https://ghfast.top/' },
+  { name: 'ghproxy.net', prefix: 'https://ghproxy.net/' },
+  { name: 'gh-proxy.com', prefix: 'https://gh-proxy.com/' }
+];
+const UPDATE_PROBE_BYTES = 256 * 1024;
+const UPDATE_PROBE_TIMEOUT_MS = 4500;
+const UPDATE_STALL_MS = 5000;
+const UPDATE_SLOW_WINDOW_MS = 7000;
+const UPDATE_SLOW_MIN_BYTES = 96 * 1024;
+
+// 小流量测速：只拉前 256KB，测完立即断开，返回实际吞吐与是否支持 Range
+function probeUpdateUrlSpeed(url, headers, redirects = 0, startAt = 0) {
+  return new Promise((resolve, reject) => {
+    if (redirects > 4) return reject(new Error('重定向次数过多'));
+    let parsed;
+    try { parsed = new URL(url); } catch (_) { return reject(new Error('测速地址无效')); }
+    if (!/^https?:$/.test(parsed.protocol)) return reject(new Error('只支持 http / https 测速'));
+    const mod = parsed.protocol === 'https:' ? https : require('http');
+    const started = startAt || Date.now();
+    let settled = false;
+    let req = null;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { if (req) req.destroy(); } catch (_) {}
+      reject(new Error('测速超时'));
+    }, UPDATE_PROBE_TIMEOUT_MS);
+    const done = (ok, data, err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { if (req) req.destroy(); } catch (_) {}
+      if (ok) resolve(data); else reject(err || new Error('测速失败'));
+    };
+    try {
+      req = mod.get(parsed, {
+        headers: Object.assign({}, headers || {}, { Range: `bytes=0-${UPDATE_PROBE_BYTES - 1}` })
+      }, (res) => {
+        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+          res.resume();
+          clearTimeout(timer);
+          settled = true;
+          try { req.destroy(); } catch (_) {}
+          return probeUpdateUrlSpeed(new URL(res.headers.location, parsed).toString(), headers, redirects + 1, started).then(resolve, reject);
+        }
+        if (res.statusCode !== 200 && res.statusCode !== 206) {
+          res.resume();
+          return done(false, null, new Error('HTTP ' + res.statusCode));
+        }
+        let bytes = 0;
+        const supportsRange = res.statusCode === 206;
+        res.on('data', (chunk) => {
+          bytes += chunk.length;
+          if (bytes >= UPDATE_PROBE_BYTES) {
+            const ms = Math.max(1, Date.now() - started);
+            done(true, { speed: bytes / (ms / 1000), bytes, ms, supportsRange });
+          }
+        });
+        res.on('end', () => {
+          if (bytes >= 16 * 1024) {
+            const ms = Math.max(1, Date.now() - started);
+            done(true, { speed: bytes / (ms / 1000), bytes, ms, supportsRange });
+          } else {
+            done(false, null, new Error('测速数据过少'));
+          }
+        });
+        res.on('error', (err) => done(false, null, err));
+      });
+      req.on('error', (err) => done(false, null, err));
+      req.setTimeout(UPDATE_PROBE_TIMEOUT_MS, () => {
+        try { req.destroy(); } catch (_) {}
+        done(false, null, new Error('测速超时'));
+      });
+    } catch (e) {
+      done(false, null, e);
+    }
+  });
 }
 
 function downloadRangeToFile(url, start, end, dest, tracker, headers, timeoutMs, onBytes, redirects = 0) {
@@ -2141,6 +2269,10 @@ async function downloadMultipart(url, destPart, totalSize, id, tracker, headers,
   }
   let received = 0;
   let lastTick = 0;
+  let lastActivity = Date.now();
+  let windowStart = Date.now();
+  let windowBytes = 0;
+  let stallTimer = null;
   const report = (force = false) => {
     const now = Date.now();
     if (!force && now - lastTick < 200) return;
@@ -2166,6 +2298,7 @@ async function downloadMultipart(url, destPart, totalSize, id, tracker, headers,
           await downloadRangeToFile(url, r.start, r.end, r.file, tracker, headers, 15000, (n) => {
             partReceived += n;
             received += n;
+            lastActivity = Date.now();
             report();
           });
           const st = fs.statSync(r.file);
@@ -2188,6 +2321,25 @@ async function downloadMultipart(url, destPart, totalSize, id, tracker, headers,
       return;
     }
   };
+  stallTimer = setInterval(() => {
+    if (failed || tracker.cancelled) return;
+    const now = Date.now();
+    if (now - lastActivity >= UPDATE_STALL_MS) {
+      failed = new Error(`当前线路连续 ${Math.round(UPDATE_STALL_MS / 1000)} 秒没有速度，自动切换线路`);
+      stopAll();
+      return;
+    }
+    if (now - windowStart >= UPDATE_SLOW_WINDOW_MS) {
+      const delta = received - windowBytes;
+      if (received > 0 && delta < UPDATE_SLOW_MIN_BYTES) {
+        failed = new Error('当前线路速度过慢，自动切换线路');
+        stopAll();
+        return;
+      }
+      windowStart = now;
+      windowBytes = received;
+    }
+  }, 500);
   try {
     const workers = [];
     for (let i = 0; i < Math.min(concurrency, ranges.length); i++) workers.push(worker());
@@ -2210,6 +2362,7 @@ async function downloadMultipart(url, destPart, totalSize, id, tracker, headers,
     });
     report(true);
   } finally {
+    if (stallTimer) clearInterval(stallTimer);
     try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
   }
 }
@@ -2217,43 +2370,93 @@ async function downloadMultipart(url, destPart, totalSize, id, tracker, headers,
 ipcMain.handle('app:downloadUpdate', async (event, payload) => {
   const { url, fileName, version, sha256, size } = payload || {};
   if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return { ok: false, error: '更新包下载地址无效' };
+  updateCancelRequested = false;
   const outName = safeUpdateFileName(fileName, version);
   const destDir = getUpdateSaveDir();
   try { fs.mkdirSync(destDir, { recursive: true }); } catch (_) {}
   const dest = path.join(destDir, outName);
   const part = dest + '.part';
   const totalSize = Number(size) || 0;
-  // GitHub Release 附件默认走加速镜像（多线路自动回退），并用 8 个分片并发下载 + 官方 API 的 SHA-256 校验；
-  // 镜像都不可用时再回退到 GitHub 直连。
+  // GitHub Release 附件先对加速镜像测速，按实测速度从快到慢尝试；
+  // 每条线路下载时实时监控，连续几秒没速度或明显过慢就自动换下一条，最后回退 GitHub 直连。
   const updateHeaders = {
     'User-Agent': `QingyueDebugOS/${app.getVersion()} (Windows)`,
     'Accept': 'application/octet-stream, */*',
     'Accept-Language': 'zh-CN,zh;q=0.9'
   };
-  const MIRROR_PREFIXES = ['https://ghfast.top/', 'https://ghproxy.net/', 'https://gh-proxy.com/'];
   const candidates = [];
   if (/^https:\/\/github\.com\//i.test(url)) {
-    for (const prefix of MIRROR_PREFIXES) candidates.push({ url: prefix + url, mirror: true });
+    activeDownloads.delete(UPDATE_ID);
+    sendUpdateProgress({ id: UPDATE_ID, status: 'testing', received: 0, total: 0, percent: 0, fileName: outName, detail: '正在测速选择最快下载线路…' });
+    const probes = await Promise.all(UPDATE_MIRRORS.map(async (m) => {
+      const murl = m.prefix + url;
+      try {
+        const r = await probeUpdateUrlSpeed(murl, updateHeaders);
+        return { url: murl, name: m.name, ok: true, speed: r.speed, supportsRange: r.supportsRange };
+      } catch (e) {
+        return { url: murl, name: m.name, ok: false, error: String((e && e.message) || e) };
+      }
+    }));
+    const okList = probes.filter(p => p.ok).sort((a, b) => b.speed - a.speed);
+    const badList = probes.filter(p => !p.ok);
+    for (const p of okList.concat(badList)) {
+      candidates.push({ url: p.url, mirror: true, name: p.name, speed: p.speed || 0, supportsRange: p.supportsRange === true });
+    }
+    candidates.push({ url, mirror: false, name: 'GitHub 直连', speed: 0, supportsRange: true });
+    sendUpdateProgress({
+      id: UPDATE_ID, status: 'testing', received: 0, total: 0, percent: 0, fileName: outName,
+      detail: okList.length ? `测速完成，优先使用 ${okList[0].name}（约 ${(okList[0].speed / 1024).toFixed(0)} KB/s）` : '加速线路测速未通过，将逐条尝试并自动回退',
+      line: candidates[0].name
+    });
+    if (updateCancelRequested) {
+      activeDownloads.delete(UPDATE_ID);
+      return { ok: false, cancelled: true, error: '已取消下载' };
+    }
+  } else {
+    candidates.push({ url, mirror: false, name: '更新服务器', speed: 0, supportsRange: true });
   }
-  candidates.push({ url, mirror: false });
   let lastErr = null;
   try {
     for (let i = 0; i < candidates.length; i++) {
+      if (updateCancelRequested) throw new Error('已取消');
       const cand = candidates[i];
+      const lineName = cand.name || (cand.mirror ? '加速线路' : 'GitHub 直连');
+      const emit = (p) => sendUpdateProgress(Object.assign({ line: lineName, mirror: !!cand.mirror }, p || {}));
+      let singleTimer = null;
       try {
         if (fs.existsSync(part)) fs.unlinkSync(part);
         activeDownloads.delete(UPDATE_ID);
-        sendUpdateProgress({ id: UPDATE_ID, status: 'connecting', received: 0, total: 0, percent: 0, fileName: outName, attempt: i, mirror: !!cand.mirror });
-        if (cand.mirror && totalSize >= 1024 * 1024) {
+        sendUpdateProgress({ id: UPDATE_ID, status: 'connecting', received: 0, total: totalSize || 0, percent: 0, fileName: outName, attempt: i, mirror: !!cand.mirror, line: lineName });
+        if (cand.mirror && cand.supportsRange !== false && totalSize >= 1024 * 1024) {
           const tracker = { multipart: true, reqs: new Set(), cancelled: false };
           activeDownloads.set(UPDATE_ID, tracker);
           try {
-            await downloadMultipart(cand.url, part, totalSize, UPDATE_ID, tracker, updateHeaders, sendUpdateProgress);
+            await downloadMultipart(cand.url, part, totalSize, UPDATE_ID, tracker, updateHeaders, emit);
           } finally {
             if (activeDownloads.get(UPDATE_ID) === tracker) activeDownloads.delete(UPDATE_ID);
           }
         } else {
-          await downloadOnce(cand.url, part, UPDATE_ID, 0, sendUpdateProgress, updateHeaders, 15000);
+          let lastBytes = -1;
+          let lastChange = Date.now();
+          const wrappedEmit = (p) => {
+            if (p && p.status === 'downloading') {
+              if (p.received > lastBytes) { lastBytes = p.received; lastChange = Date.now(); }
+            }
+            emit(p);
+          };
+          singleTimer = setInterval(() => {
+            if (Date.now() - lastChange < UPDATE_STALL_MS) return;
+            lastChange = Date.now() + 60000;
+            const d = activeDownloads.get(UPDATE_ID);
+            if (d) {
+              try { if (d.req) d.req.destroy(new Error(`当前线路连续 ${Math.round(UPDATE_STALL_MS / 1000)} 秒没有速度，自动切换线路`)); } catch (_) {}
+            }
+          }, 500);
+          try {
+            await downloadOnce(cand.url, part, UPDATE_ID, 0, wrappedEmit, updateHeaders, 12000);
+          } finally {
+            if (singleTimer) { clearInterval(singleTimer); singleTimer = null; }
+          }
         }
         if (!fs.existsSync(part)) throw new Error('没有收到更新文件');
         const actualSize = fs.statSync(part).size;
@@ -2270,9 +2473,10 @@ ipcMain.handle('app:downloadUpdate', async (event, payload) => {
         }
         if (fs.existsSync(dest)) fs.unlinkSync(dest);
         fs.renameSync(part, dest);
-        sendUpdateProgress({ id: UPDATE_ID, status: 'done', received: actualSize, total: actualSize, percent: 100, fileName: outName });
-        return { ok: true, path: dest, fileName: outName, size: actualSize };
+        sendUpdateProgress({ id: UPDATE_ID, status: 'done', received: actualSize, total: actualSize, percent: 100, fileName: outName, line: lineName });
+        return { ok: true, path: dest, fileName: outName, size: actualSize, line: lineName };
       } catch (e) {
+        if (singleTimer) clearInterval(singleTimer);
         lastErr = e;
         try { if (fs.existsSync(part)) fs.unlinkSync(part); } catch (_) {}
         const msg = String((e && e.message) || e || '');
@@ -2289,6 +2493,7 @@ ipcMain.handle('app:downloadUpdate', async (event, payload) => {
 });
 
 ipcMain.handle('app:cancelUpdate', async () => {
+  updateCancelRequested = true;
   const d = activeDownloads.get(UPDATE_ID);
   if (d) {
     if (d.multipart) d.cancelled = true;

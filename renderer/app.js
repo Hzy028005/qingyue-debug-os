@@ -1687,7 +1687,7 @@
   // ------------------------------------------------------------------
   // Settings modal (auto start / tray / update check)
   // ------------------------------------------------------------------
-  let currentAppVersion = '1.1.6';
+  let currentAppVersion = '1.1.7';
   const XIANYU_URL = 'https://m.tb.cn/h.QabSSf6?tk=fzLK6sPvrf1';
   const XIANYU_SHARE_TEXT = '【闲鱼】https://m.tb.cn/h.QabSSf6?tk=fzLK6sPvrf1 MF287 「我在闲鱼发布了【玩《三角洲行动》帧率不稳、1% Low 掉得厉害、画面发灰、】」\n点击链接直接打开';
 
@@ -1707,8 +1707,9 @@
       if (pctEl) pctEl.textContent = Math.round(pct) + '%';
       const textEl = $('#updProgressText');
       if (textEl) {
-        if (p.status === 'connecting') textEl.textContent = p.mirror ? '正在连接加速下载线路…' : '正在连接更新服务器…';
-        else if (p.status === 'downloading') textEl.textContent = p.total ? `正在下载 ${fmtUpdateSize(p.received)} / ${fmtUpdateSize(p.total)}` : `已下载 ${fmtUpdateSize(p.received)}`;
+        if (p.status === 'testing') textEl.textContent = p.detail || '正在测速选择最快下载线路…';
+        else if (p.status === 'connecting') textEl.textContent = p.line ? `正在连接 ${p.line}…` : (p.mirror ? '正在连接加速下载线路…' : '正在连接更新服务器…');
+        else if (p.status === 'downloading') textEl.textContent = (p.line ? `【${p.line}】` : '') + (p.total ? `正在下载 ${fmtUpdateSize(p.received)} / ${fmtUpdateSize(p.total)}` : `已下载 ${fmtUpdateSize(p.received)}`);
         else if (p.status === 'done') textEl.textContent = '下载完成';
         else if (p.status === 'error') textEl.textContent = '下载失败：' + (p.error || '未知错误');
         else if (p.status === 'cancelled') textEl.textContent = '已取消下载';
@@ -1725,7 +1726,7 @@
       html: `<div class="update-progress-wrap">
         <div class="update-progress-track"><div class="update-progress-bar" id="updProgressBar"></div></div>
         <div class="update-progress-meta"><span id="updProgressText">正在连接更新服务器…</span><span id="updProgressPct">0%</span></div>
-        <div class="modal-hint">默认使用加速线路下载；下载与安装完成后更新窗口会自动关闭并重启，刚才下载的安装包也会自动清理。设置与自定义滤镜预设不会丢失。</div>
+        <div class="modal-hint">开始前会先测速选择最快的加速线路；下载中连续几秒没速度或明显过慢会自动切换下一条线路。下载与安装完成后更新窗口会自动关闭并重启，刚才下载的安装包也会自动清理，设置与自定义滤镜预设不会丢失。</div>
       </div>`,
       actions: [{ label: '取消下载', cls: 'btn-soft', onClick: () => { api.cancelUpdateDownload(); } }]
     });
@@ -1974,6 +1975,13 @@
             </div>
           </div>
         </div>
+        <div class="settings-block-title">软件管理</div>
+        <div class="settings-update">
+          <div class="settings-update-head">
+            <div><div class="settings-name">卸载 清约调试 OS</div><div class="settings-desc">打开卸载程序，可彻底删除软件本体、桌面和开始菜单快捷方式、开机启动项，以及设置、预设、反馈记录和备份数据。</div></div>
+            <button class="soft-btn btn-xs" id="btnUninstallApp">卸载软件</button>
+          </div>
+        </div>
       </div>`,
       actions: [
         { label: '关闭', cls: 'btn-soft' },
@@ -2044,6 +2052,13 @@
     if (btnFeedback) btnFeedback.addEventListener('click', () => openFeedbackModal());
     const btnDonate = $('#btnDonate');
     if (btnDonate) btnDonate.addEventListener('click', () => openDonateModal());
+    const btnUninstallApp = $('#btnUninstallApp');
+    if (btnUninstallApp) btnUninstallApp.addEventListener('click', async () => {
+      if (!api.uninstallApp) { toast('当前版本不支持在软件内启动卸载程序', 'error'); return; }
+      const r = await api.uninstallApp();
+      if (r && r.ok) toast('已打开卸载程序，请按提示确认', 'success');
+      else toast((r && r.error) || '打开卸载程序失败', 'error');
+    });
     if (opts.checkUpdate) setTimeout(() => runUpdateCheck($('#setUpdateUrl') ? $('#setUpdateUrl').value.trim() : ''), 200);
   }
 

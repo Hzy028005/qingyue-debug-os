@@ -31,6 +31,7 @@ contextBridge.exposeInMainWorld('api', {
   closeWindow: () => ipcRenderer.invoke('window:close'),
   openExternal: (url) => ipcRenderer.invoke('app:openExternal', url),
   openPath: (p) => ipcRenderer.invoke('app:openPath', p),
+  uninstallApp: () => ipcRenderer.invoke('app:uninstall'),
   copyText: (text) => ipcRenderer.invoke('app:copyText', text),
   saveFeedback: (payload) => ipcRenderer.invoke('app:saveFeedback', payload),
   getDownloads: () => ipcRenderer.invoke('app:getDownloads'),
