@@ -10,6 +10,16 @@ let tray = null;
 let isQuitting = false;
 const activeDownloads = new Map();
 
+// 单实例锁：只允许一个清约调试 OS 后台进程 / 托盘图标；重复打开会唤醒已有窗口
+if (!app.requestSingleInstanceLock()) {
+  app.exit(0);
+}
+app.on('second-instance', (_event, commandLine) => {
+  // 开机自启（--minimized）遇到已有实例时不弹窗，只让已有实例保持后台
+  if (Array.isArray(commandLine) && commandLine.includes('--minimized')) return;
+  if (app.isReady()) showMainWindow();
+});
+
 // 应用设置（开机启动 / 托盘 / 更新源 / 更新包下载位置）
 const appSettings = { autoStart: false, tray: true, updateUrl: '', updateSaveDir: '' };
 function settingsFilePath() { return path.join(app.getPath('userData'), 'settings.json'); }
@@ -74,11 +84,19 @@ function applyAutoStart(enabled) {
 }
 
 function showMainWindow() {
+  if (!app.isReady()) return;
   if (!mainWindow || mainWindow.isDestroyed()) createWindow();
   if (!mainWindow) return;
   if (mainWindow.isMinimized()) mainWindow.restore();
+  if (!mainWindow.isVisible()) mainWindow.show();
   mainWindow.show();
   mainWindow.focus();
+  // Windows 下从托盘/后台再次打开时，强制把窗口提到最前
+  try {
+    mainWindow.setAlwaysOnTop(true);
+    mainWindow.setAlwaysOnTop(false);
+    mainWindow.moveTop();
+  } catch (_) {}
 }
 function toggleMainWindow() {
   if (!mainWindow || mainWindow.isDestroyed()) return showMainWindow();
@@ -500,7 +518,202 @@ function newestDownloadedDriver() {
   return null;
 }
 
+// ---------------------------------------------------------------------------
+// 后台自动清洁安装（进度回传 + 静默安装，无需逐项点击）
+// ---------------------------------------------------------------------------
+let cleanInstallState = null;
+function cleanInstallPublic(state) {
+  if (!state) return null;
+  return {
+    id: state.id,
+    status: state.status,
+    stage: state.stage,
+    percent: Math.max(0, Math.min(100, Math.round(state.percent || 0))),
+    message: state.message || '',
+    installerName: state.installerName || '',
+    elapsedSec: Math.max(0, Math.floor((Date.now() - state.startedAt) / 1000)),
+    exitCode: state.exitCode == null ? null : state.exitCode,
+    error: state.error || ''
+  };
+}
+function sendCleanInstallProgress(state) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('driver:installProgress', cleanInstallPublic(state));
+  }
+}
+function publishCleanInstall(state, status, stage, percent, message, extra) {
+  if (cleanInstallState !== state) return;
+  state.status = status;
+  state.stage = stage;
+  state.percent = percent;
+  state.message = message;
+  if (extra) Object.assign(state, extra);
+  sendCleanInstallProgress(state);
+}
+
+function buildCleanInstallWrapper(opts) {
+  const exe = String(opts.exe || '').replace(/'/g, "''");
+  const pidFile = String(opts.pidFile || '').replace(/'/g, "''");
+  const resultFile = String(opts.resultFile || '').replace(/'/g, "''");
+  const logFile = String(opts.logFile || '').replace(/'/g, "''");
+  return `$ErrorActionPreference = 'Stop'
+$resultFile = '${resultFile}'
+$pidFile = '${pidFile}'
+$logFile = '${logFile}'
+function Write-Log([string]$m) {
+  try { Add-Content -LiteralPath $logFile -Value ((Get-Date).ToString('HH:mm:ss') + ' ' + $m) -Encoding UTF8 } catch {}
+}
+function Write-Result($obj) {
+  try { ($obj | ConvertTo-Json -Compress) | Set-Content -LiteralPath $resultFile -Encoding UTF8 } catch {}
+}
+try {
+  $exe = '${exe}'
+  # NVIDIA 官方静默清洁安装参数：-s 静默、-clean 清理旧配置、-noreboot 不自动重启、-noeula 跳过协议、-nofinish 不弹完成页
+  $installArgs = @('-s','-clean','-noreboot','-noeula','-nofinish')
+  Write-Log ('launch: ' + $exe + ' ' + ($installArgs -join ' '))
+  $p = Start-Process -FilePath $exe -ArgumentList $installArgs -PassThru -WindowStyle Hidden
+  try { Set-Content -LiteralPath $pidFile -Value $p.Id -Encoding UTF8 } catch {}
+  Write-Log ('installer pid: ' + $p.Id)
+  $p.WaitForExit()
+  $code = $p.ExitCode
+  Write-Log ('installer exit: ' + $code)
+  # 有些版本的安装包会先退出自身再由子进程 setup.exe 继续安装，等待 NVIDIA 子进程结束
+  Start-Sleep -Milliseconds 900
+  $deadline = (Get-Date).AddMinutes(20)
+  while ((Get-Date) -lt $deadline) {
+    $active = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
+      try {
+        $pn = $_.ProcessName.ToLowerInvariant()
+        $path = $_.Path
+        if (-not $path) { $false }
+        elseif (($pn -match '^(setup|nvidiasetup|nvi2|nvinstall|7z|7za)$') -and ($path -match '(?i)\\\\NVIDIA\\\\|\\\\DisplayDriver\\\\|\\\\NVIDIA Corporation\\\\')) { $true }
+        else { $false }
+      } catch { $false }
+    })
+    if ($active.Count -eq 0) { break }
+    Start-Sleep -Seconds 1
+  }
+  Write-Log 'installer process tree finished'
+  Write-Result @{ ok = $true; exitCode = $code; finishedAt = (Get-Date).ToString('o') }
+} catch {
+  $msg = $_.Exception.Message
+  Write-Log ('failed: ' + $msg)
+  Write-Result @{ ok = $false; error = $msg; finishedAt = (Get-Date).ToString('o') }
+}
+`;
+}
+
+function beginCleanInstallJob(installer) {
+  const id = 'ci-' + Date.now();
+  const tmpDir = path.join(app.getPath('temp'), 'qingyue-clean-install', id);
+  fs.mkdirSync(tmpDir, { recursive: true });
+  const scriptPath = path.join(tmpDir, 'run-clean-install.ps1');
+  const pidFile = path.join(tmpDir, 'installer.pid');
+  const resultFile = path.join(tmpDir, 'result.json');
+  const logFile = path.join(tmpDir, 'install.log');
+  const wrapper = buildCleanInstallWrapper({ exe: installer, pidFile, resultFile, logFile });
+  fs.writeFileSync(scriptPath, '\ufeff' + wrapper, 'utf8');
+  try { fs.writeFileSync(logFile, '', 'utf8'); } catch (_) {}
+  const state = {
+    id,
+    installer,
+    installerName: path.basename(installer),
+    startedAt: Date.now(),
+    elevatedAt: 0,
+    wrapperPid: null,
+    status: 'running',
+    stage: 'prepare',
+    percent: 3,
+    message: '正在准备清洁安装环境…',
+    exitCode: null,
+    error: '',
+    tempDir: tmpDir,
+    scriptPath,
+    pidFile,
+    resultFile,
+    logFile,
+    timer: null,
+    _finished: false
+  };
+  cleanInstallState = state;
+  sendCleanInstallProgress(state);
+  return state;
+}
+
+function finishCleanInstallFromResult(state) {
+  if (state._finished) return;
+  let result = null;
+  try {
+    const raw = fs.readFileSync(state.resultFile, 'utf8').replace(/^\uFEFF/, '').trim();
+    if (raw) result = JSON.parse(raw);
+  } catch (_) { return; } // 结果文件可能还在写入，下个轮询周期再读
+  if (!result) return;
+  state._finished = true;
+  if (state.timer) { clearInterval(state.timer); state.timer = null; }
+  if (!result.ok) {
+    const msg = '清洁安装失败：' + (result.error || '安装脚本异常退出');
+    publishCleanInstall(state, 'error', 'error', Math.min(state.percent || 0, 90), msg, { error: result.error || msg });
+    return;
+  }
+  const code = Number(result.exitCode);
+  if ([0, 3010, 1641].includes(code)) {
+    publishCleanInstall(state, 'done', 'done', 100,
+      '清洁安装已完成，请立即重启电脑；重启后回到这里点击“重新检测”确认驱动版本。',
+      { exitCode: code, error: '' });
+  } else if (code === 1223) {
+    publishCleanInstall(state, 'cancelled', 'cancelled', Math.min(state.percent || 0, 90),
+      '安装已被取消（退出码 1223）。', { exitCode: code, error: '已取消安装' });
+  } else {
+    const msg = `清洁安装程序返回错误（退出码 ${code}）。建议重启电脑后重试，或使用“启动 DDU 彻底卸载”清理后再安装。`;
+    publishCleanInstall(state, 'error', 'error', Math.min(state.percent || 0, 90), msg, { exitCode: code, error: msg });
+  }
+}
+
+function monitorCleanInstall(state) {
+  const tick = () => {
+    if (cleanInstallState !== state || state._finished) return;
+    if (fs.existsSync(state.resultFile)) {
+      finishCleanInstallFromResult(state);
+      return;
+    }
+    const totalSec = (Date.now() - state.startedAt) / 1000;
+    if (totalSec > 35 * 60) {
+      state._finished = true;
+      if (state.timer) { clearInterval(state.timer); state.timer = null; }
+      publishCleanInstall(state, 'error', 'error', 90,
+        '安装耗时超过 35 分钟，任务仍未返回。请检查桌面上是否有 NVIDIA 安装窗口需要处理，或重启电脑后再试。',
+        { error: '安装超时' });
+      return;
+    }
+    const ready = state.elevatedAt ? (Date.now() - state.elevatedAt) / 1000 : 0;
+    let stage, percent, message;
+    if (ready < 1.5) {
+      stage = 'extract'; percent = 12; message = '已获得管理员权限，正在解压 NVIDIA 驱动安装包…';
+    } else if (ready < 4) {
+      stage = 'extract'; percent = 12 + ((ready - 1.5) / 2.5) * 9; message = '已获得管理员权限，正在解压 NVIDIA 驱动安装包…';
+    } else if (ready < 32) {
+      stage = 'clean'; percent = 21 + Math.min(1, (ready - 4) / 28) * 21; message = '正在清理旧驱动配置与残留设置…';
+    } else if (ready < 95) {
+      stage = 'install'; percent = 42 + Math.min(1, (ready - 32) / 63) * 38; message = '正在自动安装显卡驱动与组件，全程无需点击…';
+    } else {
+      stage = 'install'; percent = 80 + Math.min(0.92, 1 - Math.exp(-(ready - 95) / 80)) * 10;
+      message = '正在写入驱动文件并完成组件配置，请稍候…';
+    }
+    publishCleanInstall(state, 'running', stage, percent, message);
+  };
+  state.timer = setInterval(tick, 700);
+  tick();
+}
+
+ipcMain.handle('driver:getInstallState', async () => ({
+  ok: true,
+  state: cleanInstallState ? cleanInstallPublic(cleanInstallState) : null
+}));
+
 ipcMain.handle('driver:cleanInstall', async (event, opts) => {
+  if (cleanInstallState && cleanInstallState.status === 'running') {
+    return { ok: false, error: '已有一个清洁安装任务正在后台进行，请等待完成。' };
+  }
   let installer = opts && opts.path ? opts.path : newestDownloadedDriver();
   if (!installer || !fs.existsSync(installer)) {
     const result = await dialog.showOpenDialog(mainWindow, {
@@ -510,6 +723,9 @@ ipcMain.handle('driver:cleanInstall', async (event, opts) => {
     });
     if (result.canceled || !result.filePaths.length) return { ok: false, cancelled: true };
     installer = result.filePaths[0];
+  }
+  if (!/\.exe$/i.test(installer) || !fs.existsSync(installer)) {
+    return { ok: false, error: '请选择有效的 NVIDIA 驱动安装程序（.exe）' };
   }
   const info = parseJsonOutput(await runPS(`
 $ErrorActionPreference='SilentlyContinue'
@@ -524,20 +740,39 @@ Get-CimInstance Win32_VideoController | Where-Object { $_.Name -match 'NVIDIA|AM
     }, null, 2), 'utf8');
   } catch (_) {}
 
-  const escaped = installer.replace(/'/g, "''");
+  let state;
+  try {
+    state = beginCleanInstallJob(installer);
+  } catch (e) {
+    return { ok: false, error: '准备后台安装任务失败：' + ((e && e.message) || e) };
+  }
+  publishCleanInstall(state, 'running', 'elevate', 8, '等待管理员授权：请在弹出的 UAC 窗口点击“是”，授权后全程自动安装…');
+
+  const ps1Esc = state.scriptPath.replace(/'/g, "''");
   const ps = `
 $ErrorActionPreference = 'Stop'
-$exe = '${escaped}'
-$p = Start-Process -FilePath $exe -ArgumentList '-clean' -Verb RunAs -PassThru
-[PSCustomObject]@{ ok = $true; pid = $p.Id; path = $exe } | ConvertTo-Json -Compress
+$p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File','"${ps1Esc}"') -Verb RunAs -WindowStyle Hidden -PassThru
+[PSCustomObject]@{ ok = $true; pid = $p.Id } | ConvertTo-Json -Compress
 `;
-  const res = await runPS(ps, 30000);
+  const res = await runPS(ps, 300000);
   const parsed = parseJsonOutput(res, null);
-  if (parsed && parsed.ok) {
-    return { ok: true, launched: true, path: installer, message: '已以“清洁安装”参数启动驱动安装程序，请按向导完成安装并重启电脑。' };
+  if (!parsed || !parsed.ok) {
+    const raw = ((res && (res.stderr || res.stdout)) || '').trim();
+    const cancelled = /cancel|取消|拒绝|denied|1223/i.test(raw);
+    const errMsg = cancelled ? '已取消管理员授权，未开始安装' : ('启动后台安装失败：' + (raw || '未知错误'));
+    if (cleanInstallState === state) {
+      state._finished = true;
+      if (state.timer) { clearInterval(state.timer); state.timer = null; }
+      publishCleanInstall(state, cancelled ? 'cancelled' : 'error', cancelled ? 'cancelled' : 'error', 0, errMsg, { error: errMsg });
+    }
+    return { ok: false, cancelled, error: errMsg };
   }
-  const msg = (res.stderr || res.stdout || '').trim();
-  return { ok: false, error: /canceled|cancel/i.test(msg) ? '已取消 UAC 提权' : ('启动失败：' + msg) };
+  if (cleanInstallState !== state) return { ok: false, error: '安装任务已失效，请重试' };
+  state.wrapperPid = parsed.pid;
+  state.elevatedAt = Date.now();
+  publishCleanInstall(state, 'running', 'extract', 12, '已获得管理员权限，正在解压 NVIDIA 驱动安装包…');
+  monitorCleanInstall(state);
+  return { ok: true, started: true, id: state.id, path: installer };
 });
 
 ipcMain.handle('tools:launchDdu', async () => {

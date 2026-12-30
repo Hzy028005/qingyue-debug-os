@@ -20,7 +20,7 @@
       </div>
       <span class="brand-name">清约调试 OS</span>
       <span class="brand-sub">游戏性能调试中心</span>
-      <span class="brand-ver" id="brandVer">v1.1.5</span>
+      <span class="brand-ver" id="brandVer">v1.1.6</span>
     </div>
     <div class="titlebar-right">
       <div class="device-chip" id="titleDeviceChip">
@@ -124,6 +124,25 @@
             </div>
           </div>
 
+          <div class="clean-install-area" id="cleanInstallArea" style="display:none">
+            <div class="ci-top">
+              <div class="ci-heading">
+                <span class="ci-spinner" id="ciSpinner"></span>
+                <span id="ciTitle">正在后台自动清洁安装</span>
+              </div>
+              <span class="ci-percent" id="ciPercent">0%</span>
+            </div>
+            <div class="ci-track"><div class="ci-fill" id="ciFill"></div></div>
+            <div class="ci-message" id="ciMessage">正在准备清洁安装环境…</div>
+            <div class="ci-steps" id="ciSteps">
+              <div class="ci-step" data-step="prepare"><i></i><span>准备安装包</span></div>
+              <div class="ci-step" data-step="clean"><i></i><span>清理旧配置</span></div>
+              <div class="ci-step" data-step="install"><i></i><span>安装新驱动</span></div>
+              <div class="ci-step" data-step="finish"><i></i><span>完成收尾</span></div>
+            </div>
+            <div class="ci-note" id="ciNote">全程后台自动完成，无需点击安装向导；安装结束后请重启电脑。</div>
+          </div>
+
           <div class="reco-footer">
             <button class="link-btn light" id="btnPickInstaller">选择本地安装包</button>
             <span class="dot-sep">·</span>
@@ -154,8 +173,8 @@
           </div>
           <div class="step-card">
             <div class="step-num">2</div>
-            <div class="step-title">清洁安装</div>
-            <div class="step-text">程序会以 NVIDIA 安装器的 <code>-clean</code> 参数启动：自动移除旧配置、恢复默认设置，再安装新驱动。</div>
+            <div class="step-title">后台自动清洁安装</div>
+            <div class="step-text">获得管理员授权后，程序会用 NVIDIA 静默参数自动完成清理旧配置和安装新驱动，进度条实时显示，无需自己点下一步。</div>
           </div>
           <div class="step-card">
             <div class="step-num">3</div>

@@ -6,6 +6,12 @@ contextBridge.exposeInMainWorld('api', {
   cancelDownload: (id) => ipcRenderer.invoke('driver:cancel', id),
   pickInstaller: () => ipcRenderer.invoke('driver:pickInstaller'),
   cleanInstall: (opts) => ipcRenderer.invoke('driver:cleanInstall', opts),
+  getInstallState: () => ipcRenderer.invoke('driver:getInstallState'),
+  onInstallProgress: (cb) => {
+    const listener = (_event, data) => cb(data || {});
+    ipcRenderer.on('driver:installProgress', listener);
+    return () => ipcRenderer.removeListener('driver:installProgress', listener);
+  },
   launchDdu: () => ipcRenderer.invoke('tools:launchDdu'),
   applyPreset: (key) => ipcRenderer.invoke('npi:applyPreset', key),
   importCustomNip: () => ipcRenderer.invoke('npi:importCustom'),

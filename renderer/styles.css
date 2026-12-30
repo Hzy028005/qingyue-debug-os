@@ -192,6 +192,29 @@ input { font-family: inherit; }
 .download-track { height: 7px; border-radius: 8px; background: rgba(255, 255, 255, 0.26); overflow: hidden; }
 .download-fill { height: 100%; width: 0%; border-radius: 8px; background: #fff; transition: width 0.18s linear; box-shadow: 0 0 10px rgba(255, 255, 255, 0.6); }
 .download-meta { display: flex; justify-content: space-between; font-size: 11.5px; margin-top: 6px; opacity: 0.94; font-variant-numeric: tabular-nums; }
+.clean-install-area { position: relative; margin-top: 13px; padding: 12px 13px 11px; border-radius: 16px; background: rgba(0, 0, 0, 0.16); border: 1px solid rgba(255, 255, 255, 0.24); }
+.ci-top { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.ci-heading { display: flex; align-items: center; gap: 7px; font-size: 12.5px; font-weight: 700; letter-spacing: 0.1px; }
+.ci-spinner { width: 10px; height: 10px; border-radius: 50%; border: 2px solid rgba(255, 255, 255, 0.34); border-top-color: #fff; animation: ciSpin 0.9s linear infinite; flex: none; }
+.clean-install-area.done .ci-spinner { animation: none; border-color: #fff; background: #fff; }
+.clean-install-area.error .ci-spinner, .clean-install-area.cancelled .ci-spinner { animation: none; border-color: #ffd9c2; background: #ffd9c2; }
+@keyframes ciSpin { to { transform: rotate(360deg); } }
+.ci-percent { font-size: 16px; font-weight: 800; font-variant-numeric: tabular-nums; }
+.ci-track { height: 9px; border-radius: 10px; background: rgba(255, 255, 255, 0.24); overflow: hidden; margin-top: 9px; }
+.ci-fill { position: relative; overflow: hidden; height: 100%; width: 0%; border-radius: 10px; background: linear-gradient(90deg, #fff, #ffe8d2); box-shadow: 0 0 12px rgba(255, 255, 255, 0.55); transition: width 0.45s ease; }
+.ci-fill::after { content: ""; position: absolute; inset: 0; background: linear-gradient(100deg, transparent 20%, rgba(255, 255, 255, 0.75) 50%, transparent 80%); transform: translateX(-100%); animation: ciShine 1.5s linear infinite; }
+.clean-install-area.done .ci-fill::after, .clean-install-area.error .ci-fill::after, .clean-install-area.cancelled .ci-fill::after { animation: none; display: none; }
+@keyframes ciShine { to { transform: translateX(100%); } }
+.ci-message { font-size: 11.8px; line-height: 1.5; margin-top: 7px; min-height: 18px; opacity: 0.97; }
+.ci-steps { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; margin-top: 9px; }
+.ci-step { display: flex; align-items: center; justify-content: center; gap: 4px; font-size: 10px; padding: 4px 3px; border-radius: 8px; background: rgba(255, 255, 255, 0.12); opacity: 0.62; white-space: nowrap; transition: all 0.2s; }
+.ci-step i { width: 6px; height: 6px; border-radius: 50%; background: rgba(255, 255, 255, 0.55); flex: none; }
+.ci-step.active { background: rgba(255, 255, 255, 0.26); opacity: 1; font-weight: 700; }
+.ci-step.active i { background: #fff; box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.26); }
+.ci-step.done { background: #fff; color: #e85300; opacity: 1; font-weight: 700; }
+.ci-step.done i { background: #ff6a13; }
+.ci-note { font-size: 10.3px; line-height: 1.45; opacity: 0.78; margin-top: 7px; }
+.clean-install-area.error .ci-fill, .clean-install-area.cancelled .ci-fill { background: #ffe0d0; }
 .reco-footer { position: relative; margin-top: auto; padding-top: 14px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 
 .section-card { padding: 20px 24px 22px; margin-top: 16px; }

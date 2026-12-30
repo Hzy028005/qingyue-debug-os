@@ -102,6 +102,7 @@
     detectedSeries: null,
     seriesManual: false,
     download: { id: null, busy: false, mode: null, version: null, path: null },
+    cleanInstall: { busy: false, last: null },
     filter: { key: 'fps', params: null, dirtyCustom: false, curves: null, presets: [], customPresets: [] },
     opt: { saved: {}, pending: {}, dirty: false, busy: false, loaded: false, slim: false, slimBusy: false, slimAction: '' },
     cpu: { saved: {}, pending: {}, dirty: false, busy: false, loaded: false, hwBusy: false },
@@ -318,11 +319,22 @@
     }
     // 没有可解析的数字版本时，禁用自动下载
     const numeric = /^\d{3}\.\d{2}$/.test(db.version);
-    $('#btnDownloadInstall').disabled = !numeric || state.download.busy;
-    $('#btnDownloadOnly').disabled = !numeric || state.download.busy;
     $('#btnDownloadInstall').querySelector('span').textContent = numeric ? '下载并清洁安装' : '前往官网下载';
+    refreshDriverButtons();
     const detailBtn = $('#btnOpenDetail');
     detailBtn.textContent = numeric && db.detailUrl && db.detailUrl.includes('/details/') ? '官网详情页' : '打开官网';
+  }
+
+  function refreshDriverButtons() {
+    const db = state.driverDb[state.series];
+    const numeric = !!(db && /^\d{3}\.\d{2}$/.test(db.version));
+    const busy = state.download.busy || state.cleanInstall.busy;
+    $('#btnDownloadInstall').disabled = !numeric || busy;
+    $('#btnDownloadOnly').disabled = !numeric || busy;
+    const pickBtn = $('#btnPickInstaller');
+    if (pickBtn) pickBtn.disabled = state.cleanInstall.busy;
+    const dduBtn = $('#btnDdu');
+    if (dduBtn) dduBtn.disabled = state.cleanInstall.busy;
   }
 
   function setDownloadUI(visible, statusText, percent) {
@@ -337,9 +349,52 @@
 
   function setDownloadBusy(busy) {
     state.download.busy = busy;
-    $('#btnDownloadInstall').disabled = busy;
-    $('#btnDownloadOnly').disabled = busy;
     $('#btnCancelDownload').style.display = busy ? 'inline-flex' : 'none';
+    refreshDriverButtons();
+  }
+
+  const CLEAN_STEP_ORDER = { prepare: 0, extract: 0, elevate: 0, clean: 1, install: 2, finish: 3, done: 3 };
+  function renderCleanInstall(p) {
+    if (!p) return;
+    const area = $('#cleanInstallArea');
+    area.style.display = 'block';
+    area.classList.toggle('done', p.status === 'done');
+    area.classList.toggle('error', p.status === 'error' || p.status === 'cancelled');
+    area.classList.toggle('cancelled', p.status === 'cancelled');
+    const status = p.status || 'running';
+    const title = status === 'done' ? '清洁安装完成' : (status === 'cancelled' ? '已取消清洁安装' : (status === 'error' ? '清洁安装未完成' : '正在后台自动清洁安装'));
+    $('#ciTitle').textContent = title;
+    const pct = Math.max(0, Math.min(100, Number(p.percent) || 0));
+    $('#ciPercent').textContent = Math.round(pct) + '%';
+    $('#ciFill').style.width = pct + '%';
+    $('#ciMessage').textContent = p.message || '正在处理…';
+    const stepIdx = CLEAN_STEP_ORDER[p.stage];
+    const order = ['prepare', 'clean', 'install', 'finish'];
+    const activeOrder = (status === 'running' && stepIdx != null) ? stepIdx : -1;
+    $('#ciSteps').querySelectorAll('.ci-step').forEach((el) => {
+      const idx = order.indexOf(el.dataset.step);
+      let cls = 'ci-step';
+      if (status === 'done') cls += ' done';
+      else if (idx < activeOrder) cls += ' done';
+      else if (idx === activeOrder) cls += ' active';
+      else if ((status === 'error' || status === 'cancelled') && idx === stepIdx) cls += ' active';
+      el.className = cls;
+    });
+    const note = $('#ciNote');
+    if (status === 'done') note.textContent = '现在重启电脑即可；重启后回到这里点击“重新检测”确认驱动版本。';
+    else if (status === 'cancelled') note.textContent = '未开始安装。可以重新点击“下载并清洁安装”或“选择本地安装包”再试。';
+    else if (status === 'error') note.textContent = '可以重启电脑后重试，或用下方“启动 DDU 彻底卸载”清理残留后再安装。';
+    else note.textContent = '全程后台自动完成，无需点击安装向导；安装结束后请重启电脑。';
+    const spinner = $('#ciSpinner');
+    if (spinner) spinner.style.display = status === 'done' ? 'none' : 'inline-block';
+  }
+
+  function applyCleanInstallState(p) {
+    if (!p) return;
+    state.cleanInstall.last = p;
+    state.cleanInstall.busy = p.status === 'running';
+    refreshDriverButtons();
+    renderCleanInstall(p);
   }
 
   api.onDownloadProgress((p) => {
@@ -360,7 +415,7 @@
   });
 
   async function startDownload(mode, versionOverride) {
-    if (state.download.busy) return;
+    if (state.download.busy || state.cleanInstall.busy) return;
     const db = state.driverDb[state.series];
     if (!db) return;
     const version = versionOverride || db.version;
@@ -400,24 +455,49 @@
     }
   }
 
+  api.onInstallProgress((p) => {
+    if (!p) return;
+    applyCleanInstallState(p);
+    if (p.status === 'done') {
+      toast('清洁安装完成，请重启电脑', 'success');
+    } else if (p.status === 'error') {
+      toast(p.message || '清洁安装未完成', 'error');
+    }
+  });
+
+  async function syncCleanInstallState() {
+    if (!api.getInstallState) return;
+    try {
+      const r = await api.getInstallState();
+      if (r && r.ok && r.state) applyCleanInstallState(r.state);
+    } catch (_) {}
+  }
+
   async function runCleanInstall(path) {
-    setDownloadUI(true, '正在启动 NVIDIA 清洁安装程序，请在弹出的 UAC 窗口点击“是”…', 100);
-    const res = await api.cleanInstall({ path });
-    if (res && res.ok) {
-      setDownloadUI(true, '安装程序已启动 · 请按向导完成安装并重启电脑', 100);
-      openModal({
-        icon: '✓',
-        title: '清洁安装已启动',
-        sub: 'NVIDIA 安装程序正在运行',
-        html: `<div>已使用安装器的 <code>-clean</code> 参数启动，它会先清理旧驱动的设置再安装。<br><br><b>接下来：</b>按向导点击“同意并继续 → 精简/自定义 → 安装”，完成后重启电脑；重启后回到清约调试 OS 点击“重新检测”验证版本号。</div>`,
-        actions: [{ label: '知道了', cls: 'btn-primary' }]
-      });
-    } else if (res && res.cancelled) {
-      setDownloadUI(true, '已取消选择安装包', 100);
-    } else {
-      const msg = (res && res.error) || '启动清洁安装失败';
-      setDownloadUI(true, msg, 0);
-      toast(msg, 'error');
+    if (state.cleanInstall.busy) {
+      toast('已有清洁安装任务正在后台进行，请等待完成', 'info');
+      return;
+    }
+    state.cleanInstall.busy = true;
+    refreshDriverButtons();
+    setDownloadUI(false);
+    renderCleanInstall({ status: 'running', stage: 'prepare', percent: 2, message: '正在准备清洁安装环境…' });
+    let res;
+    try {
+      res = await api.cleanInstall({ path });
+    } catch (err) {
+      res = { ok: false, error: (err && err.message) || '启动清洁安装失败' };
+    }
+    if (!res || !res.ok) {
+      const cancelled = !!(res && res.cancelled);
+      const msg = cancelled ? '已取消管理员授权，未开始安装' : ((res && res.error) || '启动清洁安装失败');
+      applyCleanInstallState({ status: cancelled ? 'cancelled' : 'error', stage: 'error', percent: 0, message: msg });
+      if (!cancelled) toast(msg, 'error');
+      return;
+    }
+    // 成功后由 driver:installProgress 事件持续驱动进度；兜底设置一次运行态
+    if (state.cleanInstall.last && state.cleanInstall.last.status !== 'running') {
+      applyCleanInstallState({ status: 'running', stage: 'extract', percent: 12, message: '已获得管理员权限，正在解压 NVIDIA 驱动安装包…' });
     }
   }
 
@@ -429,16 +509,17 @@
     setDownloadBusy(false);
   });
   $('#btnPickInstaller').addEventListener('click', async () => {
+    if (state.cleanInstall.busy) return;
     const res = await api.pickInstaller();
     if (!res || !res.ok) return;
     openModal({
       icon: '?',
-      title: '使用这个安装包清洁安装？',
+      title: '使用这个安装包后台清洁安装？',
       sub: res.path,
-      html: `<div>将以 <code>-clean</code> 参数启动该 NVIDIA 安装程序，清理旧驱动配置后安装。启动时会弹出 UAC，请点击“是”。</div>`,
+      html: `<div>将自动以后台静默方式清理旧驱动配置并安装新驱动，全过程在软件内进度条显示，<b>不需要自己点安装向导</b>。<br><br>启动时会弹出一次 UAC，请点击“是”；安装完成后重启电脑即可。</div>`,
       actions: [
         { label: '取消', cls: 'btn-soft' },
-        { label: '清洁安装', cls: 'btn-primary', onClick: () => runCleanInstall(res.path) }
+        { label: '开始自动安装', cls: 'btn-primary', onClick: () => runCleanInstall(res.path) }
       ]
     });
   });
@@ -1606,7 +1687,7 @@
   // ------------------------------------------------------------------
   // Settings modal (auto start / tray / update check)
   // ------------------------------------------------------------------
-  let currentAppVersion = '1.1.5';
+  let currentAppVersion = '1.1.6';
   const XIANYU_URL = 'https://m.tb.cn/h.QabSSf6?tk=fzLK6sPvrf1';
   const XIANYU_SHARE_TEXT = '【闲鱼】https://m.tb.cn/h.QabSSf6?tk=fzLK6sPvrf1 MF287 「我在闲鱼发布了【玩《三角洲行动》帧率不稳、1% Low 掉得厉害、画面发灰、】」\n点击链接直接打开';
 
@@ -2238,6 +2319,7 @@
 
     // hardware
     await loadHardware();
+    await syncCleanInstallState();
     renderComboGrid();
     renderNpiGrid();
 
