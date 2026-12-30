@@ -42,6 +42,22 @@ function getUpdateSaveDir() {
     return defaultUpdateSaveDir();
   }
 }
+// 旧版更新器可能不会删除下载包；新版首次启动时顺手清理同版本的残留更新包
+function cleanupCurrentVersionPackages() {
+  try {
+    const escVer = app.getVersion().replace(/\./g, '\\.');
+    const re = new RegExp('^(?:清约调试OS|QingyueDebugOS|OS)-v?' + escVer + '-win64\\.zip$', 'i');
+    const dirs = new Set([getUpdateSaveDir(), defaultUpdateSaveDir()].map(d => path.resolve(d)));
+    for (const dir of dirs) {
+      let names = [];
+      try { names = fs.readdirSync(dir); } catch (_) { continue; }
+      for (const name of names) {
+        if (!re.test(name)) continue;
+        try { fs.unlinkSync(path.join(dir, name)); } catch (_) {}
+      }
+    }
+  } catch (_) {}
+}
 function loginArgs() {
   return process.defaultApp ? [path.resolve(process.argv[1]), '--minimized'] : ['--minimized'];
 }
@@ -131,6 +147,7 @@ app.whenReady().then(() => {
   loadAppSettings();
   syncTray();
   createWindow();
+  setTimeout(cleanupCurrentVersionPackages, 1500);
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
     else showMainWindow();
