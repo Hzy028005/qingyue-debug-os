@@ -1,7 +1,7 @@
 {
   "name": "qingyue-debug-os",
   "productName": "清约调试 OS",
-  "version": "1.1.4",
+  "version": "1.1.5",
   "description": "清约调试 OS - 游戏帧率与显卡性能优化中心",
   "main": "main.js",
   "author": "清约调试 OS",

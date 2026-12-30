@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, shell, dialog, Tray, Menu } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, dialog, Tray, Menu, clipboard } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -10,8 +10,8 @@ let tray = null;
 let isQuitting = false;
 const activeDownloads = new Map();
 
-// 应用设置（开机启动 / 托盘 / 更新源）
-const appSettings = { autoStart: false, tray: true, updateUrl: '' };
+// 应用设置（开机启动 / 托盘 / 更新源 / 更新包下载位置）
+const appSettings = { autoStart: false, tray: true, updateUrl: '', updateSaveDir: '' };
 function settingsFilePath() { return path.join(app.getPath('userData'), 'settings.json'); }
 function loadAppSettings() {
   try {
@@ -20,6 +20,7 @@ function loadAppSettings() {
       if (typeof raw.autoStart === 'boolean') appSettings.autoStart = raw.autoStart;
       if (typeof raw.tray === 'boolean') appSettings.tray = raw.tray;
       if (typeof raw.updateUrl === 'string') appSettings.updateUrl = raw.updateUrl.slice(0, 500);
+      if (typeof raw.updateSaveDir === 'string') appSettings.updateSaveDir = raw.updateSaveDir.slice(0, 1000);
     }
   } catch (_) {}
 }
@@ -28,6 +29,18 @@ function saveAppSettings() {
     fs.mkdirSync(path.dirname(settingsFilePath()), { recursive: true });
     fs.writeFileSync(settingsFilePath(), JSON.stringify(appSettings, null, 2), 'utf8');
   } catch (_) {}
+}
+function defaultUpdateSaveDir() { return app.getPath('downloads'); }
+function getUpdateSaveDir() {
+  const custom = String(appSettings.updateSaveDir || '').trim();
+  if (!custom) return defaultUpdateSaveDir();
+  try {
+    const dir = path.resolve(custom);
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
+  } catch (_) {
+    return defaultUpdateSaveDir();
+  }
 }
 function loginArgs() {
   return process.defaultApp ? [path.resolve(process.argv[1]), '--minimized'] : ['--minimized'];
@@ -1514,6 +1527,30 @@ ipcMain.handle('app:openPath', (e, p) => {
   if (typeof p === 'string' && fs.existsSync(p)) shell.openPath(p);
 });
 ipcMain.handle('app:getDownloads', () => app.getPath('downloads'));
+ipcMain.handle('app:copyText', (e, text) => {
+  try { clipboard.writeText(String(text == null ? '' : text)); return { ok: true }; }
+  catch (err) { return { ok: false, error: String((err && err.message) || err) }; }
+});
+ipcMain.handle('app:saveFeedback', (e, payload) => {
+  try {
+    const fb = payload && typeof payload === 'object' ? payload : {};
+    const dir = path.join(app.getPath('userData'), 'feedbacks');
+    fs.mkdirSync(dir, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const file = path.join(dir, `feedback-${stamp}.json`);
+    fs.writeFileSync(file, JSON.stringify({
+      type: String(fb.type || '其他').slice(0, 80),
+      description: String(fb.description || '').slice(0, 5000),
+      contact: String(fb.contact || '').slice(0, 200),
+      system: String(fb.system || '').slice(0, 500),
+      appVersion: app.getVersion(),
+      createdAt: new Date().toISOString()
+    }, null, 2), 'utf8');
+    return { ok: true, path: file };
+  } catch (err) {
+    return { ok: false, error: '保存反馈失败：' + String((err && err.message) || err) };
+  }
+});
 
 // ---------------------------------------------------------------------------
 // Settings, tray, update check & in-app updater
@@ -1566,25 +1603,61 @@ ipcMain.handle('settings:get', async () => {
       updateUrl: appSettings.updateUrl || '',
       defaultSource: cfg.defaultSource || '',
       effectiveSource: (appSettings.updateUrl || cfg.defaultSource || ''),
-      hasDefaultSource: !!cfg.defaultSource
+      hasDefaultSource: !!cfg.defaultSource,
+      updateSaveDir: appSettings.updateSaveDir || '',
+      defaultUpdateSaveDir: defaultUpdateSaveDir(),
+      effectiveUpdateSaveDir: getUpdateSaveDir()
     }
   };
+});
+
+ipcMain.handle('settings:chooseUpdateDir', async () => {
+  try {
+    const current = getUpdateSaveDir();
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: '选择更新包下载位置',
+      defaultPath: current,
+      buttonLabel: '选择此文件夹',
+      properties: ['openDirectory', 'createDirectory']
+    });
+    if (res.canceled || !res.filePaths || !res.filePaths[0]) return { ok: false, canceled: true };
+    return { ok: true, path: res.filePaths[0] };
+  } catch (err) {
+    return { ok: false, error: '选择文件夹失败：' + String((err && err.message) || err) };
+  }
 });
 
 ipcMain.handle('settings:set', async (event, patch) => {
   if (!patch || typeof patch !== 'object') return { ok: false, error: '参数错误' };
   let updateUrl = appSettings.updateUrl || '';
+  let updateSaveDir = appSettings.updateSaveDir || '';
   if (typeof patch.updateUrl === 'string') {
     const u = patch.updateUrl.trim();
     const valid = /^https?:\/\//i.test(u) || /^[\w.-]+\/[\w.-]+$/.test(u);
     if (u && !valid) return { ok: false, error: '更新源请填 GitHub 仓库链接（如 https://github.com/用户名/仓库）、owner/repo，或 http(s) 开头的 JSON 清单地址' };
     updateUrl = u.slice(0, 500);
   }
+  if (typeof patch.updateSaveDir === 'string') {
+    const dir = patch.updateSaveDir.trim();
+    if (dir) {
+      if (!path.isAbsolute(dir)) return { ok: false, error: '下载位置请选择电脑上的绝对路径文件夹' };
+      try {
+        fs.mkdirSync(dir, { recursive: true });
+        const probe = path.join(dir, '.qingyue-write-test-' + Date.now());
+        fs.writeFileSync(probe, 'ok');
+        fs.unlinkSync(probe);
+      } catch (_) {
+        return { ok: false, error: '这个文件夹无法写入，请换一个位置（不要选系统受保护目录）' };
+      }
+    }
+    updateSaveDir = dir.slice(0, 1000);
+  }
   if (typeof patch.autoStart === 'boolean') {
     if (!applyAutoStart(patch.autoStart)) return { ok: false, error: '写入开机启动项失败（可能被安全软件拦截）' };
   }
   if (typeof patch.tray === 'boolean') appSettings.tray = patch.tray;
   appSettings.updateUrl = updateUrl;
+  appSettings.updateSaveDir = updateSaveDir;
   saveAppSettings();
   syncTray();
   if (!appSettings.tray && mainWindow && !mainWindow.isVisible()) showMainWindow();
@@ -1598,7 +1671,10 @@ ipcMain.handle('settings:set', async (event, patch) => {
       updateUrl: appSettings.updateUrl,
       defaultSource: cfg.defaultSource || '',
       effectiveSource: (appSettings.updateUrl || cfg.defaultSource || ''),
-      hasDefaultSource: !!cfg.defaultSource
+      hasDefaultSource: !!cfg.defaultSource,
+      updateSaveDir: appSettings.updateSaveDir || '',
+      defaultUpdateSaveDir: defaultUpdateSaveDir(),
+      effectiveUpdateSaveDir: getUpdateSaveDir()
     }
   };
 });
@@ -1831,11 +1907,11 @@ async function downloadMultipart(url, destPart, totalSize, id, tracker, headers,
       const r = ranges[i];
       let lastErr = null;
       let done = false;
-      for (let attempt = 0; attempt < 3 && !failed && !tracker.cancelled; attempt++) {
+      for (let attempt = 0; attempt < 2 && !failed && !tracker.cancelled; attempt++) {
         let partReceived = 0;
         try {
           try { fs.rmSync(r.file, { force: true }); } catch (_) {}
-          await downloadRangeToFile(url, r.start, r.end, r.file, tracker, headers, 20000, (n) => {
+          await downloadRangeToFile(url, r.start, r.end, r.file, tracker, headers, 15000, (n) => {
             partReceived += n;
             received += n;
             report();
@@ -1890,23 +1966,24 @@ ipcMain.handle('app:downloadUpdate', async (event, payload) => {
   const { url, fileName, version, sha256, size } = payload || {};
   if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return { ok: false, error: '更新包下载地址无效' };
   const outName = safeUpdateFileName(fileName, version);
-  const destDir = app.getPath('downloads');
+  const destDir = getUpdateSaveDir();
+  try { fs.mkdirSync(destDir, { recursive: true }); } catch (_) {}
   const dest = path.join(destDir, outName);
   const part = dest + '.part';
   const totalSize = Number(size) || 0;
-  // GitHub Release 附件会跳转到 release-assets.githubusercontent.com，部分网络环境无法直连；
-  // 直连失败时自动改用可用的 GitHub 加速线路，并用 8 个分片并发下载 + 官方 API 的 SHA-256 校验。
+  // GitHub Release 附件默认走加速镜像（多线路自动回退），并用 8 个分片并发下载 + 官方 API 的 SHA-256 校验；
+  // 镜像都不可用时再回退到 GitHub 直连。
   const updateHeaders = {
     'User-Agent': `QingyueDebugOS/${app.getVersion()} (Windows)`,
     'Accept': 'application/octet-stream, */*',
     'Accept-Language': 'zh-CN,zh;q=0.9'
   };
-  const candidates = [{ url, mirror: false }];
+  const MIRROR_PREFIXES = ['https://ghfast.top/', 'https://ghproxy.net/', 'https://gh-proxy.com/'];
+  const candidates = [];
   if (/^https:\/\/github\.com\//i.test(url)) {
-    for (const prefix of ['https://ghproxy.net/', 'https://ghfast.top/', 'https://gh-proxy.com/']) {
-      candidates.push({ url: prefix + url, mirror: true });
-    }
+    for (const prefix of MIRROR_PREFIXES) candidates.push({ url: prefix + url, mirror: true });
   }
+  candidates.push({ url, mirror: false });
   let lastErr = null;
   try {
     for (let i = 0; i < candidates.length; i++) {
@@ -1914,7 +1991,7 @@ ipcMain.handle('app:downloadUpdate', async (event, payload) => {
       try {
         if (fs.existsSync(part)) fs.unlinkSync(part);
         activeDownloads.delete(UPDATE_ID);
-        sendUpdateProgress({ id: UPDATE_ID, status: 'connecting', received: 0, total: 0, percent: 0, fileName: outName, attempt: i });
+        sendUpdateProgress({ id: UPDATE_ID, status: 'connecting', received: 0, total: 0, percent: 0, fileName: outName, attempt: i, mirror: !!cand.mirror });
         if (cand.mirror && totalSize >= 1024 * 1024) {
           const tracker = { multipart: true, reqs: new Set(), cancelled: false };
           activeDownloads.set(UPDATE_ID, tracker);
@@ -1924,7 +2001,7 @@ ipcMain.handle('app:downloadUpdate', async (event, payload) => {
             if (activeDownloads.get(UPDATE_ID) === tracker) activeDownloads.delete(UPDATE_ID);
           }
         } else {
-          await downloadOnce(cand.url, part, UPDATE_ID, 0, sendUpdateProgress, updateHeaders, cand.mirror ? 20000 : 12000);
+          await downloadOnce(cand.url, part, UPDATE_ID, 0, sendUpdateProgress, updateHeaders, 15000);
         }
         if (!fs.existsSync(part)) throw new Error('没有收到更新文件');
         const actualSize = fs.statSync(part).size;
@@ -2049,6 +2126,12 @@ try {
   Start-Sleep -Seconds 4
   try { Remove-Item -LiteralPath $script:BackupDir -Recurse -Force -ErrorAction SilentlyContinue } catch {}
   try { Remove-Item -LiteralPath $extract -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+  try {
+    if (Test-Path -LiteralPath $ZipPath) {
+      Remove-Item -LiteralPath $ZipPath -Force -ErrorAction SilentlyContinue
+      Write-Log ('removed update package: ' + $ZipPath)
+    }
+  } catch { Write-Log ('remove package skipped: ' + $_.Exception.Message) }
   Write-Log 'update done'
 } catch {
   $msg = $_.Exception.Message
@@ -2061,6 +2144,7 @@ try {
     [System.Windows.MessageBox]::Show(('自动更新失败：' + $msg + [Environment]::NewLine + [Environment]::NewLine + '已尽量恢复旧版本。可重新打开软件后使用“打开下载页”手动下载新版压缩包覆盖。' + [Environment]::NewLine + '日志：' + $LogPath), '清约调试 OS 更新失败') | Out-Null
   } catch {}
 }
+exit 0
 `;
 }
 
@@ -2069,9 +2153,12 @@ ipcMain.handle('app:installUpdate', async (event, zipPath) => {
   if (!app.isPackaged) return { ok: false, error: '开发模式不支持自动覆盖安装，请用打包版测试自动更新' };
   const resolved = zipPath ? path.resolve(String(zipPath)) : '';
   if (!resolved || !fs.existsSync(resolved)) return { ok: false, error: '更新包不存在，可能已被清理' };
-  const downloadsDir = path.resolve(app.getPath('downloads'));
-  const rel = path.relative(downloadsDir, resolved);
-  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return { ok: false, error: '更新包路径不被允许' };
+  const allowedRoots = [getUpdateSaveDir(), app.getPath('downloads')].map(r => path.resolve(r));
+  const inAllowedRoot = allowedRoots.some(root => {
+    const rel = path.relative(root, resolved);
+    return !!rel && !rel.startsWith('..') && !path.isAbsolute(rel);
+  });
+  if (!inAllowedRoot) return { ok: false, error: '更新包路径不被允许' };
   if (!/\.zip$/i.test(resolved)) return { ok: false, error: '更新包不是 ZIP 文件' };
   const appDir = path.dirname(process.execPath);
   const exeName = path.basename(process.execPath);
@@ -2098,7 +2185,7 @@ ipcMain.handle('app:installUpdate', async (event, zipPath) => {
     // 通过 cmd start 脱离 Electron 进程树，保证主程序退出后更新脚本仍能继续运行
     const child = spawn('cmd.exe', [
       '/c', 'start', '""', '/B', 'powershell.exe',
-      '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ps1
+      '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', ps1
     ], { detached: true, stdio: 'ignore', windowsHide: true, cwd: os.tmpdir() });
     child.on('error', () => {});
     child.unref();

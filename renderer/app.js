@@ -1606,7 +1606,9 @@
   // ------------------------------------------------------------------
   // Settings modal (auto start / tray / update check)
   // ------------------------------------------------------------------
-  let currentAppVersion = '1.1.4';
+  let currentAppVersion = '1.1.5';
+  const XIANYU_URL = 'https://m.tb.cn/h.QabSSf6?tk=fzLK6sPvrf1';
+  const XIANYU_SHARE_TEXT = '【闲鱼】https://m.tb.cn/h.QabSSf6?tk=fzLK6sPvrf1 MF287 「我在闲鱼发布了【玩《三角洲行动》帧率不稳、1% Low 掉得厉害、画面发灰、】」\n点击链接直接打开';
 
   function fmtUpdateSize(n) {
     if (!n) return '0 MB';
@@ -1624,7 +1626,7 @@
       if (pctEl) pctEl.textContent = Math.round(pct) + '%';
       const textEl = $('#updProgressText');
       if (textEl) {
-        if (p.status === 'connecting') textEl.textContent = '正在连接更新服务器…';
+        if (p.status === 'connecting') textEl.textContent = p.mirror ? '正在连接加速下载线路…' : '正在连接更新服务器…';
         else if (p.status === 'downloading') textEl.textContent = p.total ? `正在下载 ${fmtUpdateSize(p.received)} / ${fmtUpdateSize(p.total)}` : `已下载 ${fmtUpdateSize(p.received)}`;
         else if (p.status === 'done') textEl.textContent = '下载完成';
         else if (p.status === 'error') textEl.textContent = '下载失败：' + (p.error || '未知错误');
@@ -1642,7 +1644,7 @@
       html: `<div class="update-progress-wrap">
         <div class="update-progress-track"><div class="update-progress-bar" id="updProgressBar"></div></div>
         <div class="update-progress-meta"><span id="updProgressText">正在连接更新服务器…</span><span id="updProgressPct">0%</span></div>
-        <div class="modal-hint">下载完成后可选择“立即重启并安装”，软件会自动替换为新版并重新打开；设置与自定义滤镜预设不会丢失。</div>
+        <div class="modal-hint">默认使用加速线路下载；下载与安装完成后更新窗口会自动关闭并重启，刚才下载的安装包也会自动清理。设置与自定义滤镜预设不会丢失。</div>
       </div>`,
       actions: [{ label: '取消下载', cls: 'btn-soft', onClick: () => { api.cancelUpdateDownload(); } }]
     });
@@ -1674,9 +1676,9 @@
         title: `v${esc(info.latestVersion)} 更新包已下载完成`,
         sub: dl.fileName,
         html: `<div style="word-break:break-all;">下载位置：${esc(dl.path)}（${fmtUpdateSize(dl.size)}）</div>
-          <div class="modal-hint">点“立即重启并安装”后软件会自动退出，解压新版并替换当前程序文件夹，再自动重新打开；设置和自定义滤镜预设保存在用户目录，不会丢失。</div>`,
+          <div class="modal-hint">点“立即重启并安装”后更新窗口会自动关闭，软件自动退出、解压新版并替换当前程序文件夹，再自动重新打开；更新完成后安装包会自动清理，设置和自定义滤镜预设不会丢失。</div>`,
         actions: [
-          { label: '稍后', cls: 'btn-soft', onClick: () => toast('更新包已保存到下载文件夹，可稍后手动解压覆盖') },
+          { label: '稍后', cls: 'btn-soft', onClick: () => toast('更新包已保存，可稍后手动解压覆盖') },
           { label: '立即重启并安装', cls: 'btn-primary', onClick: async () => {
               const inst = await api.installUpdate(dl.path);
               if (!inst || !inst.ok) {
@@ -1692,7 +1694,8 @@
                 });
                 return;
               }
-              toast('正在重启并安装更新…', 'success');
+              closeModal();
+              toast('更新完成，正在自动重启…', 'success');
             } }
         ]
       });
@@ -1728,9 +1731,90 @@
     }
   }
 
+  function collectFeedback() {
+    const typeEl = $('#fbType');
+    const descEl = $('#fbDesc');
+    const contactEl = $('#fbContact');
+    const type = typeEl ? typeEl.value : '其他问题';
+    const description = descEl ? descEl.value.trim() : '';
+    const contact = contactEl ? contactEl.value.trim() : '';
+    const system = `${navigator.platform || 'Windows'} / ${navigator.userAgent || ''}`.slice(0, 360);
+    const text = `【清约调试 OS 反馈】\n反馈类型：${type}\n软件版本：v${currentAppVersion}\n系统环境：${system}\n问题描述：${description || '（未填写）'}\n联系方式：${contact || '（未填写）'}`;
+    return { type, description, contact, system, text };
+  }
+
+  function openFeedbackModal() {
+    openModal({
+      icon: '!',
+      title: '问题反馈',
+      sub: '描述越具体，定位和修复越快',
+      html: `<div class="fb-form">
+        <label class="settings-label" for="fbType" style="margin-top:0">反馈类型</label>
+        <select class="modal-input fb-select" id="fbType">
+          <option>优化失败 / 设置没生效</option>
+          <option>游戏帧率 / 画面滤镜问题</option>
+          <option>更新 / 安装问题</option>
+          <option>功能建议</option>
+          <option>其他问题</option>
+        </select>
+        <label class="settings-label" for="fbDesc">问题描述（必填）</label>
+        <textarea class="modal-input" id="fbDesc" placeholder="例如：点击一键优化后某一步失败；或某游戏帧率低、1% Low 掉帧、画面发灰，写一下游戏名和具体现象。"></textarea>
+        <label class="settings-label" for="fbContact">联系方式（选填）</label>
+        <input class="modal-input" id="fbContact" placeholder="QQ / 微信 / 闲鱼，方便作者联系你">
+        <div class="modal-hint">反馈会自动附带软件版本与系统环境；提交到 GitHub 需要登录，也可以直接复制反馈内容通过闲鱼发给作者。</div>
+      </div>`,
+      actions: [
+        { label: '关闭', cls: 'btn-soft' },
+        { label: '复制反馈内容', cls: 'btn-soft', closeAfter: false, onClick: async () => {
+            const fb = collectFeedback();
+            if (!fb.description) { toast('请先填写问题描述', 'error'); return; }
+            await api.saveFeedback({ type: fb.type, description: fb.description, contact: fb.contact, system: fb.system });
+            const r = await api.copyText(fb.text);
+            if (r && r.ok) toast('反馈内容已复制，可直接发给作者', 'success');
+            else toast('复制失败，请手动选择文本复制', 'error');
+          } },
+        { label: '去 GitHub 提交', cls: 'btn-primary', closeAfter: false, onClick: async () => {
+            const fb = collectFeedback();
+            if (!fb.description) { toast('请先填写问题描述', 'error'); return; }
+            await api.saveFeedback({ type: fb.type, description: fb.description, contact: fb.contact, system: fb.system });
+            await api.copyText(fb.text);
+            const summary = fb.description.replace(/\s+/g, ' ').slice(0, 32);
+            const title = `[反馈] ${fb.type}：${summary}`;
+            const issueBody = `${fb.text}\n\n（补充说明可写在这里，截图可直接拖进输入框）`;
+            const url = 'https://github.com/Hzy028005/qingyue-debug-os/issues/new?title=' + encodeURIComponent(title) + '&body=' + encodeURIComponent(issueBody.slice(0, 1200));
+            await api.openExternal(url);
+            toast('反馈内容已保存并复制，正在打开 GitHub 提交页…', 'success');
+            closeModal();
+          } }
+      ]
+    });
+  }
+
+  function openDonateModal() {
+    openModal({
+      icon: '♥',
+      title: '打赏作者',
+      sub: '清约调试 OS 免费使用，打赏完全自愿',
+      html: `<div class="qr-grid">
+        <div class="qr-card">
+          <div class="qr-title"><span class="qr-dot wechat"></span>微信赞赏</div>
+          <img class="qr-img" src="../assets/wechat-pay.png" alt="微信收款码">
+          <div class="qr-tip">打开微信扫一扫</div>
+        </div>
+        <div class="qr-card">
+          <div class="qr-title"><span class="qr-dot alipay"></span>支付宝赞赏</div>
+          <img class="qr-img" src="../assets/alipay-pay.png" alt="支付宝收款码">
+          <div class="qr-tip">打开支付宝扫一扫</div>
+        </div>
+      </div>
+      <div class="modal-hint" style="text-align:center;margin-top:10px">每一份支持都会用于持续更新与优化，感谢你 ♥</div>`,
+      actions: [{ label: '知道了', cls: 'btn-primary' }]
+    });
+  }
+
   async function openSettingsModal(opts = {}) {
     const res = await api.getSettings();
-    const s = (res && res.settings) || { autoStart: false, tray: true, updateUrl: '', defaultSource: '', hasDefaultSource: false };
+    const s = (res && res.settings) || { autoStart: false, tray: true, updateUrl: '', defaultSource: '', hasDefaultSource: false, updateSaveDir: '', effectiveUpdateSaveDir: '', defaultUpdateSaveDir: '' };
     const ver = (res && res.version) || currentAppVersion;
     currentAppVersion = ver;
     const verEl = $('#brandVer');
@@ -1739,6 +1823,8 @@
     const srcState = s.hasDefaultSource
       ? `已内置更新源：${esc(s.defaultSource)}；下方留空即使用内置源，其他人无需设置就能直接检查更新。`
       : '填写 GitHub 仓库地址（如 https://github.com/用户名/仓库）或 owner/repo 简写；支持 GitHub / Gitee Release 自动识别，也可填 JSON 清单 URL。';
+    let currentUpdateDir = s.effectiveUpdateSaveDir || s.defaultUpdateSaveDir || '';
+    let customDir = !!s.updateSaveDir;
     openModal({
       icon: '⚙',
       title: '设置',
@@ -1761,6 +1847,52 @@
           <input class="modal-input" id="setUpdateUrl" style="margin-top:6px" placeholder="https://github.com/用户名/仓库" value="${esc(s.updateUrl || '')}">
           <div class="modal-hint">${srcState}</div>
         </div>
+        <div class="settings-update">
+          <div class="settings-update-head">
+            <div><div class="settings-name">更新包下载位置</div><div class="settings-desc">新版压缩包下载到这里，安装成功后会自动清理。</div></div>
+            <div class="settings-dir-actions">
+              <button class="soft-btn btn-xs" id="btnOpenUpdateDir">打开</button>
+              <button class="soft-btn btn-xs" id="btnChooseUpdateDir">更改</button>
+            </div>
+          </div>
+          <div class="settings-path" id="setUpdateDirPath">${esc(currentUpdateDir)}</div>
+          <div class="modal-hint settings-dir-hint"><span id="setUpdateDirMode">${customDir ? '自定义位置' : '默认下载文件夹'}</span><span id="resetUpdateDirWrap" style="${customDir ? '' : 'display:none'}"> · <button class="link-btn" id="btnResetUpdateDir">恢复默认</button></span></div>
+        </div>
+        <div class="settings-block-title">服务与支持</div>
+        <div class="settings-services">
+          <div class="service-row service-row-hot">
+            <div class="service-icon">⚡</div>
+            <div class="service-main">
+              <div class="service-head"><div class="settings-name">一对一精调</div><span class="service-badge">作者亲自调</span></div>
+              <div class="settings-desc">帧率不稳、1% Low 掉帧、画面发灰？由清约远程一对一精调。</div>
+              <div class="service-actions">
+                <button class="service-btn service-btn-primary" id="btnXianyu">一对一精调点我</button>
+                <button class="link-btn" id="btnCopyXianyu">打不开？复制闲鱼口令</button>
+              </div>
+            </div>
+          </div>
+          <div class="service-row">
+            <div class="service-icon service-icon-blue">!</div>
+            <div class="service-main">
+              <div class="service-head"><div class="settings-name">问题反馈</div></div>
+              <div class="settings-desc">遇到优化失败、帧率异常或更新问题？写下现象并自动附带版本与系统信息。</div>
+              <div class="service-actions">
+                <button class="service-btn" id="btnFeedback">问题反馈</button>
+                <span class="service-note">可复制内容或提交到 GitHub Issues</span>
+              </div>
+            </div>
+          </div>
+          <div class="service-row">
+            <div class="service-icon service-icon-pink">♥</div>
+            <div class="service-main">
+              <div class="service-head"><div class="settings-name">打赏作者</div></div>
+              <div class="settings-desc">如果清约调试 OS 帮到了你，欢迎请作者喝杯咖啡，支持持续更新。</div>
+              <div class="service-actions">
+                <button class="service-btn" id="btnDonate">打赏作者</button>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>`,
       actions: [
         { label: '关闭', cls: 'btn-soft' },
@@ -1782,8 +1914,55 @@
     };
     bindRow('rowAutoStart', 'setAutoStart');
     bindRow('rowTray', 'setTray');
+    const refreshDirUI = () => {
+      if ($('#setUpdateDirPath')) $('#setUpdateDirPath').textContent = currentUpdateDir;
+      if ($('#setUpdateDirMode')) $('#setUpdateDirMode').textContent = customDir ? '自定义位置' : '默认下载文件夹';
+      if ($('#resetUpdateDirWrap')) $('#resetUpdateDirWrap').style.display = customDir ? '' : 'none';
+    };
     const btnCheck = $('#btnCheckUpdateInModal');
     if (btnCheck) btnCheck.addEventListener('click', () => runUpdateCheck($('#setUpdateUrl') ? $('#setUpdateUrl').value.trim() : ''));
+    const btnChooseDir = $('#btnChooseUpdateDir');
+    if (btnChooseDir) btnChooseDir.addEventListener('click', async () => {
+      btnChooseDir.disabled = true;
+      try {
+        const pick = await api.chooseUpdateDir();
+        if (!pick || !pick.ok || !pick.path) {
+          if (pick && pick.error) toast(pick.error, 'error');
+          return;
+        }
+        const saved = await api.saveSettings({ updateSaveDir: pick.path });
+        if (!saved || !saved.ok) { toast((saved && saved.error) || '设置下载位置失败', 'error'); return; }
+        currentUpdateDir = (saved.settings && saved.settings.effectiveUpdateSaveDir) || pick.path;
+        customDir = !!(saved.settings && saved.settings.updateSaveDir);
+        refreshDirUI();
+        toast('更新包下载位置已更新', 'success');
+      } finally {
+        btnChooseDir.disabled = false;
+      }
+    });
+    const btnOpenDir = $('#btnOpenUpdateDir');
+    if (btnOpenDir) btnOpenDir.addEventListener('click', () => { if (currentUpdateDir) api.openPath(currentUpdateDir); });
+    const btnResetDir = $('#btnResetUpdateDir');
+    if (btnResetDir) btnResetDir.addEventListener('click', async () => {
+      const saved = await api.saveSettings({ updateSaveDir: '' });
+      if (!saved || !saved.ok) { toast((saved && saved.error) || '恢复默认下载位置失败', 'error'); return; }
+      currentUpdateDir = (saved.settings && saved.settings.effectiveUpdateSaveDir) || s.defaultUpdateSaveDir || '';
+      customDir = false;
+      refreshDirUI();
+      toast('已恢复默认下载文件夹', 'success');
+    });
+    const btnXianyu = $('#btnXianyu');
+    if (btnXianyu) btnXianyu.addEventListener('click', () => api.openExternal(XIANYU_URL));
+    const btnCopyXianyu = $('#btnCopyXianyu');
+    if (btnCopyXianyu) btnCopyXianyu.addEventListener('click', async () => {
+      const r = await api.copyText(XIANYU_SHARE_TEXT);
+      if (r && r.ok) toast('闲鱼口令已复制，打开闲鱼粘贴即可', 'success');
+      else toast('复制失败，请手动打开链接', 'error');
+    });
+    const btnFeedback = $('#btnFeedback');
+    if (btnFeedback) btnFeedback.addEventListener('click', () => openFeedbackModal());
+    const btnDonate = $('#btnDonate');
+    if (btnDonate) btnDonate.addEventListener('click', () => openDonateModal());
     if (opts.checkUpdate) setTimeout(() => runUpdateCheck($('#setUpdateUrl') ? $('#setUpdateUrl').value.trim() : ''), 200);
   }
 
