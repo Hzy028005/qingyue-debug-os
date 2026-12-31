@@ -381,9 +381,11 @@
       el.className = cls;
     });
     const note = $('#ciNote');
-    if (status === 'done') note.textContent = '现在重启电脑即可；重启后回到这里点击“重新检测”确认驱动版本。';
+    if (status === 'done') note.textContent = p.needsReboot
+      ? '驱动已安装成功，现在重启电脑即可生效；重启后回到这里点击“重新检测”确认驱动版本。'
+      : '建议现在重启电脑；重启后回到这里点击“重新检测”确认驱动版本。';
     else if (status === 'cancelled') note.textContent = '未开始安装。可以重新点击“下载并清洁安装”或“选择本地安装包”再试。';
-    else if (status === 'error') note.textContent = '可以重启电脑后重试，或用下方“启动 DDU 彻底卸载”清理残留后再安装。';
+    else if (status === 'error') note.textContent = (p.logDir ? '诊断日志：' + p.logDir + '；' : '') + '可以重启电脑后重试，或用下方“启动 DDU 彻底卸载”清理残留后再安装。';
     else note.textContent = '全程后台自动完成，无需点击安装向导；安装结束后请重启电脑。';
     const spinner = $('#ciSpinner');
     if (spinner) spinner.style.display = status === 'done' ? 'none' : 'inline-block';
@@ -1687,7 +1689,7 @@
   // ------------------------------------------------------------------
   // Settings modal (auto start / tray / update check)
   // ------------------------------------------------------------------
-  let currentAppVersion = '1.1.8';
+  let currentAppVersion = '1.1.9';
   const XIANYU_URL = 'https://m.tb.cn/h.QabSSf6?tk=fzLK6sPvrf1';
   const XIANYU_SHARE_TEXT = '【闲鱼】https://m.tb.cn/h.QabSSf6?tk=fzLK6sPvrf1 MF287 「我在闲鱼发布了【玩《三角洲行动》帧率不稳、1% Low 掉得厉害、画面发灰、】」\n点击链接直接打开';
 

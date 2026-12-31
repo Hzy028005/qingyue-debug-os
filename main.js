@@ -562,7 +562,9 @@ function cleanInstallPublic(state) {
     installerName: state.installerName || '',
     elapsedSec: Math.max(0, Math.floor((Date.now() - state.startedAt) / 1000)),
     exitCode: state.exitCode == null ? null : state.exitCode,
-    error: state.error || ''
+    error: state.error || '',
+    needsReboot: !!state.needsReboot,
+    logDir: state.tempDir || ''
   };
 }
 function sendCleanInstallProgress(state) {
@@ -685,16 +687,35 @@ function finishCleanInstallFromResult(state) {
     return;
   }
   const code = Number(result.exitCode);
-  if ([0, 3010, 1641].includes(code)) {
+  // NVIDIA 静默安装：0 = 成功；1 / 3010 / 1641 = 安装成功但需要重启后生效
+  // 之前只把 0/3010/1641 当成功，导致返回 1 时误报安装失败。
+  if (code === 0) {
     publishCleanInstall(state, 'done', 'done', 100,
-      '清洁安装已完成，请立即重启电脑；重启后回到这里点击“重新检测”确认驱动版本。',
-      { exitCode: code, error: '' });
+      '清洁安装已完成，建议重启电脑后回到这里点击“重新检测”确认驱动版本。',
+      { exitCode: code, error: '', needsReboot: false });
+  } else if (code === 1 || code === 3010 || code === 1641) {
+    publishCleanInstall(state, 'done', 'done', 100,
+      `驱动已安装成功（退出码 ${code}，需要重启电脑后生效）。请立即重启电脑；重启后回到这里点击“重新检测”确认驱动版本。`,
+      { exitCode: code, error: '', needsReboot: true });
   } else if (code === 1223) {
     publishCleanInstall(state, 'cancelled', 'cancelled', Math.min(state.percent || 0, 90),
       '安装已被取消（退出码 1223）。', { exitCode: code, error: '已取消安装' });
   } else {
-    const msg = `清洁安装程序返回错误（退出码 ${code}）。建议重启电脑后重试，或使用“启动 DDU 彻底卸载”清理后再安装。`;
-    publishCleanInstall(state, 'error', 'error', Math.min(state.percent || 0, 90), msg, { exitCode: code, error: msg });
+    const hints = {
+      2: '安装程序未找到兼容的显卡或系统（笔记本请确认下载的是 notebook 版驱动），也可能该版本已经安装。',
+      3: '安装程序检测到硬件或系统不兼容，或当前环境不满足安装条件。',
+      8: '驱动安装过程中失败，常见原因是旧驱动残留、安全软件拦截或系统组件缺失。',
+      1602: '你取消了驱动安装。',
+      1603: '安装过程中发生致命错误，常见于旧驱动残留、权限不足或磁盘空间不足。',
+      1618: '另一个安装程序正在运行，请关闭其他安装/更新窗口后重试。',
+      1619: '驱动安装包无法打开，可能下载不完整或已损坏，请重新下载。',
+      1620: '驱动安装包已损坏，请重新下载。',
+      1625: '安装被系统策略阻止。'
+    };
+    const hint = hints[code] || '安装程序没有正常完成，请先重启电脑；如果仍然失败，可使用“启动 DDU 彻底卸载”清理后再安装。';
+    const msg = `清洁安装未完成（退出码 ${code}）：${hint}`;
+    publishCleanInstall(state, 'error', 'error', Math.min(state.percent || 0, 90), msg,
+      { exitCode: code, error: msg, needsReboot: false });
   }
 }
 
