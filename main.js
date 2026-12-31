@@ -1928,14 +1928,8 @@ ipcMain.handle('settings:chooseUpdateDir', async () => {
 
 ipcMain.handle('settings:set', async (event, patch) => {
   if (!patch || typeof patch !== 'object') return { ok: false, error: '参数错误' };
-  let updateUrl = appSettings.updateUrl || '';
+  let updateUrl = '';
   let updateSaveDir = appSettings.updateSaveDir || '';
-  if (typeof patch.updateUrl === 'string') {
-    const u = patch.updateUrl.trim();
-    const valid = /^https?:\/\//i.test(u) || /^[\w.-]+\/[\w.-]+$/.test(u);
-    if (u && !valid) return { ok: false, error: '更新源请填 GitHub 仓库链接（如 https://github.com/用户名/仓库）、owner/repo，或 http(s) 开头的 JSON 清单地址' };
-    updateUrl = u.slice(0, 500);
-  }
   if (typeof patch.updateSaveDir === 'string') {
     const dir = patch.updateSaveDir.trim();
     if (dir) {
@@ -2069,12 +2063,11 @@ function parseUpdateFeed(data) {
 }
 
 ipcMain.handle('app:checkUpdate', async (event, overrideUrl) => {
-  const override = overrideUrl != null ? String(overrideUrl).trim() : '';
   const cfg = getUpdateConfig();
-  const configured = override || (appSettings.updateUrl || '').trim() || cfg.defaultSource || '';
-  if (!configured) return { ok: false, error: '还没有配置更新源：请在设置里填入 GitHub 仓库地址（如 https://github.com/用户名/仓库）后再检查' };
+  const configured = cfg.defaultSource || (overrideUrl != null ? String(overrideUrl).trim() : '');
+  if (!configured) return { ok: false, error: '内置更新源未配置，请稍后重试' };
   const apiUrl = normalizeUpdateSource(configured);
-  if (!apiUrl) return { ok: false, error: '更新源地址无效：请填 GitHub 仓库链接或 http(s) 开头的 JSON 清单地址' };
+  if (!apiUrl) return { ok: false, error: '内置更新源地址无效，请稍后重试或更新软件' };
   try {
     const data = await fetchJson(apiUrl, 0, { 'Accept': 'application/vnd.github+json, application/json' });
     const parsed = parseUpdateFeed(data);
@@ -2087,7 +2080,7 @@ ipcMain.handle('app:checkUpdate', async (event, overrideUrl) => {
       hasUpdate: compareVersions(parsed.version, current) > 0,
       notes: parsed.notes,
       url: parsed.releasePage || parsed.downloadUrl || '',
-      releasePage: parsed.releasePage || (cfg.releasesPage && !(appSettings.updateUrl || override) ? cfg.releasesPage : ''),
+      releasePage: parsed.releasePage || cfg.releasesPage || '',
       downloadUrl: parsed.downloadUrl || '',
       assetName: parsed.assetName || '',
       assetSize: parsed.assetSize || 0,
@@ -2514,6 +2507,21 @@ $AppDir = ${q(p.appDir)}
 $ExeName = ${q(p.exeName)}
 $LogPath = ${q(p.logPath)}
 $ErrorActionPreference = 'Stop'
+try {
+  Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class QingyueConsoleHider {
+  [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+  public static void Hide() {
+    IntPtr h = GetConsoleWindow();
+    if (h != IntPtr.Zero) ShowWindow(h, 0);
+  }
+}
+"@
+  [QingyueConsoleHider]::Hide()
+} catch {}
 $script:BackupDir = $null
 $script:Renamed = $false
 function Write-Log([string]$s) {
@@ -2539,14 +2547,8 @@ try {
   $extract = Join-Path $env:TEMP ('qingyue-update\\extract-' + [guid]::NewGuid().ToString('N'))
   New-Item -ItemType Directory -Path $extract -Force | Out-Null
   Write-Log ('extracting ' + $ZipPath)
-  $tar = Join-Path $env:SystemRoot 'System32\\tar.exe'
-  if (Test-Path -LiteralPath $tar) {
-    & $tar -xf $ZipPath -C $extract | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw ('tar 解压失败，退出码 ' + $LASTEXITCODE) }
-  } else {
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    [System.IO.Compression.ZipFile]::ExtractToDirectory($ZipPath, $extract)
-  }
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  [System.IO.Compression.ZipFile]::ExtractToDirectory($ZipPath, $extract)
   $found = Get-ChildItem -LiteralPath $extract -Recurse -Filter $ExeName -File -ErrorAction SilentlyContinue | Select-Object -First 1
   if (-not $found) { throw ('更新包中未找到 ' + $ExeName) }
   $newRoot = $found.Directory.FullName
@@ -2639,12 +2641,17 @@ ipcMain.handle('app:installUpdate', async (event, zipPath) => {
       logPath
     }), 'utf8');
     try { fs.writeFileSync(logPath, '', 'utf8'); } catch (_) {}
-    // 通过 cmd start 脱离 Electron 进程树，保证主程序退出后更新脚本仍能继续运行
-    const child = spawn('cmd.exe', [
-      '/c', 'start', '""', '/B', 'powershell.exe',
-      '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', ps1
-    ], { detached: true, stdio: 'ignore', windowsHide: true, cwd: os.tmpdir() });
-    child.on('error', () => {});
+    // 用系统自带的 wscript 作为隐藏启动器：不显示命令行窗口，也不经过 cmd，
+    // PowerShell 更新脚本以完全隐藏的方式在后台运行，完成后自行退出。
+    const psExe = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    const wscriptExe = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'wscript.exe');
+    const vbsPath = path.join(tmpRoot, 'launch-update.vbs');
+    const cmdLine = `"${psExe}" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "${ps1}"`;
+    const vbs = `Set sh = CreateObject("WScript.Shell")\r\nsh.Run "${cmdLine.replace(/"/g, '""')}", 0, False\r\n`;
+    fs.writeFileSync(vbsPath, vbs, 'ascii');
+    const child = spawn(wscriptExe, ['//B', '//NoLogo', vbsPath], { stdio: 'ignore', windowsHide: true });
+    let spawnError = null;
+    child.on('error', (e) => { spawnError = e; });
     child.unref();
     let ready = false;
     for (let i = 0; i < 50; i++) {
@@ -2654,7 +2661,7 @@ ipcMain.handle('app:installUpdate', async (event, zipPath) => {
       } catch (_) {}
     }
     if (!ready) {
-      return { ok: false, error: '更新程序未能启动（可能被安全软件拦截），请关闭拦截后重试，或使用“打开下载页”手动更新。' };
+      return { ok: false, error: spawnError ? ('更新程序启动失败：' + spawnError.message) : '更新程序未能启动（可能被安全软件拦截），请关闭拦截后重试，或使用“打开下载页”手动更新。' };
     }
     isQuitting = true;
     setTimeout(() => { app.quit(); }, 250);

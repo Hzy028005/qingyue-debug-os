@@ -1687,7 +1687,7 @@
   // ------------------------------------------------------------------
   // Settings modal (auto start / tray / update check)
   // ------------------------------------------------------------------
-  let currentAppVersion = '1.1.7';
+  let currentAppVersion = '1.1.8';
   const XIANYU_URL = 'https://m.tb.cn/h.QabSSf6?tk=fzLK6sPvrf1';
   const XIANYU_SHARE_TEXT = '【闲鱼】https://m.tb.cn/h.QabSSf6?tk=fzLK6sPvrf1 MF287 「我在闲鱼发布了【玩《三角洲行动》帧率不稳、1% Low 掉得厉害、画面发灰、】」\n点击链接直接打开';
 
@@ -1896,15 +1896,11 @@
 
   async function openSettingsModal(opts = {}) {
     const res = await api.getSettings();
-    const s = (res && res.settings) || { autoStart: false, tray: true, updateUrl: '', defaultSource: '', hasDefaultSource: false, updateSaveDir: '', effectiveUpdateSaveDir: '', defaultUpdateSaveDir: '' };
+    const s = (res && res.settings) || { autoStart: false, tray: true, updateSaveDir: '', effectiveUpdateSaveDir: '', defaultUpdateSaveDir: '' };
     const ver = (res && res.version) || currentAppVersion;
     currentAppVersion = ver;
     const verEl = $('#brandVer');
     if (verEl) verEl.textContent = 'v' + ver;
-    const srcLabel = s.hasDefaultSource ? '自定义更新源（留空使用内置更新源）' : '更新源地址（GitHub 仓库链接 / JSON 清单）';
-    const srcState = s.hasDefaultSource
-      ? `已内置更新源：${esc(s.defaultSource)}；下方留空即使用内置源，其他人无需设置就能直接检查更新。`
-      : '填写 GitHub 仓库地址（如 https://github.com/用户名/仓库）或 owner/repo 简写；支持 GitHub / Gitee Release 自动识别，也可填 JSON 清单 URL。';
     let currentUpdateDir = s.effectiveUpdateSaveDir || s.defaultUpdateSaveDir || '';
     let customDir = !!s.updateSaveDir;
     openModal({
@@ -1925,9 +1921,6 @@
             <div><div class="settings-name">检查更新</div><div class="settings-ver" style="margin-top:3px">当前版本 v${esc(ver)}</div></div>
             <button class="soft-btn btn-xs" id="btnCheckUpdateInModal">检查更新</button>
           </div>
-          <label class="settings-label" for="setUpdateUrl">${srcLabel}</label>
-          <input class="modal-input" id="setUpdateUrl" style="margin-top:6px" placeholder="https://github.com/用户名/仓库" value="${esc(s.updateUrl || '')}">
-          <div class="modal-hint">${srcState}</div>
         </div>
         <div class="settings-update">
           <div class="settings-update-head">
@@ -1988,8 +1981,7 @@
         { label: '保存设置', cls: 'btn-primary', onClick: async () => {
             const autoStart = $('#setAutoStart') ? $('#setAutoStart').checked : false;
             const tray = $('#setTray') ? $('#setTray').checked : false;
-            const updateUrl = $('#setUpdateUrl') ? $('#setUpdateUrl').value.trim() : '';
-            const saveRes = await api.saveSettings({ autoStart, tray, updateUrl });
+            const saveRes = await api.saveSettings({ autoStart, tray, updateUrl: '' });
             if (saveRes && saveRes.ok) toast('设置已保存', 'success');
             else toast((saveRes && saveRes.error) || '保存设置失败', 'error');
           } }
@@ -2009,7 +2001,7 @@
       if ($('#resetUpdateDirWrap')) $('#resetUpdateDirWrap').style.display = customDir ? '' : 'none';
     };
     const btnCheck = $('#btnCheckUpdateInModal');
-    if (btnCheck) btnCheck.addEventListener('click', () => runUpdateCheck($('#setUpdateUrl') ? $('#setUpdateUrl').value.trim() : ''));
+    if (btnCheck) btnCheck.addEventListener('click', () => runUpdateCheck(''));
     const btnChooseDir = $('#btnChooseUpdateDir');
     if (btnChooseDir) btnChooseDir.addEventListener('click', async () => {
       btnChooseDir.disabled = true;
@@ -2059,7 +2051,7 @@
       if (r && r.ok) toast('已打开卸载程序，请按提示确认', 'success');
       else toast((r && r.error) || '打开卸载程序失败', 'error');
     });
-    if (opts.checkUpdate) setTimeout(() => runUpdateCheck($('#setUpdateUrl') ? $('#setUpdateUrl').value.trim() : ''), 200);
+    if (opts.checkUpdate) setTimeout(() => runUpdateCheck(''), 200);
   }
 
   $('#btnSettings').addEventListener('click', () => openSettingsModal());
