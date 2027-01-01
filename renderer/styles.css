@@ -203,7 +203,8 @@ input { font-family: inherit; }
 .ci-track { height: 9px; border-radius: 10px; background: rgba(255, 255, 255, 0.24); overflow: hidden; margin-top: 9px; }
 .ci-fill { position: relative; overflow: hidden; height: 100%; width: 0%; border-radius: 10px; background: linear-gradient(90deg, #fff, #ffe8d2); box-shadow: 0 0 12px rgba(255, 255, 255, 0.55); transition: width 0.45s ease; }
 .ci-fill::after { content: ""; position: absolute; inset: 0; background: linear-gradient(100deg, transparent 20%, rgba(255, 255, 255, 0.75) 50%, transparent 80%); transform: translateX(-100%); animation: ciShine 1.5s linear infinite; }
-.clean-install-area.done .ci-fill::after, .clean-install-area.error .ci-fill::after, .clean-install-area.cancelled .ci-fill::after { animation: none; display: none; }
+.clean-install-area.done .ci-fill::after, .clean-install-area.error .ci-fill::after, .clean-install-area.cancelled .ci-fill::after, .clean-install-area.paused .ci-fill::after { animation: none; display: none; }
+.clean-install-area.paused .ci-spinner { animation: none; border-color: #fff; background: #fff; }
 @keyframes ciShine { to { transform: translateX(100%); } }
 .ci-message { font-size: 11.8px; line-height: 1.5; margin-top: 7px; min-height: 18px; opacity: 0.97; }
 .ci-steps { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; margin-top: 9px; }
@@ -214,6 +215,14 @@ input { font-family: inherit; }
 .ci-step.done { background: #fff; color: #e85300; opacity: 1; font-weight: 700; }
 .ci-step.done i { background: #ff6a13; }
 .ci-note { font-size: 10.3px; line-height: 1.45; opacity: 0.78; margin-top: 7px; }
+.ci-actions { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+.ci-btn { display: inline-flex; align-items: center; justify-content: center; gap: 5px; height: 30px; padding: 0 14px; border-radius: 9px; border: 1px solid rgba(255, 255, 255, 0.45); background: rgba(255, 255, 255, 0.16); color: #fff; font-size: 12px; font-weight: 700; cursor: pointer; transition: background 0.15s, transform 0.12s, opacity 0.15s; font-family: inherit; }
+.ci-btn:hover { background: rgba(255, 255, 255, 0.28); }
+.ci-btn:active { transform: scale(0.97); }
+.ci-btn.primary { background: #fff; border-color: #fff; color: #d94c00; box-shadow: 0 3px 10px rgba(0, 0, 0, 0.16); }
+.ci-btn.primary:hover { background: #fff7ef; }
+.ci-btn.ghost { background: transparent; border-color: rgba(255, 255, 255, 0.3); opacity: 0.82; }
+.ci-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .clean-install-area.error .ci-fill, .clean-install-area.cancelled .ci-fill { background: #ffe0d0; }
 .reco-footer { position: relative; margin-top: auto; padding-top: 14px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 

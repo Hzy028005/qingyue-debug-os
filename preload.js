@@ -6,6 +6,9 @@ contextBridge.exposeInMainWorld('api', {
   cancelDownload: (id) => ipcRenderer.invoke('driver:cancel', id),
   pickInstaller: () => ipcRenderer.invoke('driver:pickInstaller'),
   cleanInstall: (opts) => ipcRenderer.invoke('driver:cleanInstall', opts),
+  pauseInstall: () => ipcRenderer.invoke('driver:pauseInstall'),
+  resumeInstall: () => ipcRenderer.invoke('driver:resumeInstall'),
+  discardInstall: () => ipcRenderer.invoke('driver:discardInstall'),
   getInstallState: () => ipcRenderer.invoke('driver:getInstallState'),
   onInstallProgress: (cb) => {
     const listener = (_event, data) => cb(data || {});

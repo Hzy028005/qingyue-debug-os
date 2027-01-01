@@ -20,7 +20,7 @@
       </div>
       <span class="brand-name">清约调试 OS</span>
       <span class="brand-sub">游戏性能调试中心</span>
-      <span class="brand-ver" id="brandVer">v1.1.9</span>
+      <span class="brand-ver" id="brandVer">v1.2.0</span>
     </div>
     <div class="titlebar-right">
       <div class="device-chip" id="titleDeviceChip">
@@ -113,7 +113,7 @@
               <span>下载并清洁安装</span>
             </button>
             <button class="btn btn-ghost-light" id="btnDownloadOnly">仅下载</button>
-            <button class="btn btn-ghost-light" id="btnCancelDownload" style="display:none">取消下载</button>
+            <button class="btn btn-ghost-light" id="btnCancelDownload" style="display:none">暂停下载</button>
           </div>
 
           <div class="download-area" id="downloadArea" style="display:none">
@@ -141,6 +141,11 @@
               <div class="ci-step" data-step="finish"><i></i><span>完成收尾</span></div>
             </div>
             <div class="ci-note" id="ciNote">全程后台自动完成，无需点击安装向导；安装结束后请重启电脑。</div>
+            <div class="ci-actions" id="ciActions" style="display:none">
+              <button class="ci-btn primary" id="btnResumeInstall" style="display:none">继续安装</button>
+              <button class="ci-btn" id="btnPauseInstall" style="display:none">暂停安装</button>
+              <button class="ci-btn ghost" id="btnDropInstall" style="display:none">放弃任务</button>
+            </div>
           </div>
 
           <div class="reco-footer">

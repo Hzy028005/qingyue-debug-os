@@ -195,6 +195,7 @@ app.whenReady().then(() => {
   syncTray();
   createWindow();
   setTimeout(cleanupCurrentVersionPackages, 1500);
+  setTimeout(cleanupOldCleanInstallTemp, 4000);
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
     else showMainWindow();
@@ -439,35 +440,106 @@ const defaultDownloadHeaders = {
   'Accept-Language': 'zh-CN,zh;q=0.9',
   'Referer': 'https://www.nvidia.cn/'
 };
-function downloadOnce(url, destPart, id, redirects = 0, onProgress = sendDownloadProgress, headers = null, idleTimeoutMs = 45000) {
+const cancelledDriverDownloads = new Set();
+const PART_META_SUFFIX = '.part.json';
+
+function driverPartMetaPath(part) { return part + PART_META_SUFFIX; }
+function readDriverPartMeta(part) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(driverPartMetaPath(part), 'utf8'));
+    if (raw && typeof raw === 'object') {
+      return { total: Number(raw.total) || 0, url: String(raw.url || ''), updatedAt: Number(raw.updatedAt) || 0 };
+    }
+  } catch (_) {}
+  return { total: 0, url: '', updatedAt: 0 };
+}
+function writeDriverPartMeta(part, meta) {
+  try { fs.writeFileSync(driverPartMetaPath(part), JSON.stringify(meta), 'utf8'); } catch (_) {}
+}
+function removeFileQuietly(p) {
+  try { if (p && fs.existsSync(p)) fs.unlinkSync(p); } catch (_) {}
+}
+function isValidDriverInstaller(p) {
+  try {
+    const st = fs.statSync(p);
+    if (!st.isFile() || st.size < 50 * 1024 * 1024) return false;
+    const fd = fs.openSync(p, 'r');
+    const head = Buffer.alloc(2);
+    fs.readSync(fd, head, 0, 2, 0);
+    fs.closeSync(fd);
+    return head.toString('ascii') === 'MZ';
+  } catch (_) { return false; }
+}
+
+function downloadOnce(url, destPart, id, redirects = 0, onProgress = sendDownloadProgress, headers = null, idleTimeoutMs = 45000, startOffset = 0, knownTotal = 0) {
   return new Promise((resolve, reject) => {
     if (redirects > 6) return reject(new Error('重定向次数过多'));
     let parsedUrl;
     try { parsedUrl = new URL(url); } catch (_) { return reject(new Error('下载地址格式无效')); }
     if (!/^https?:$/.test(parsedUrl.protocol)) return reject(new Error('只支持 http / https 下载'));
     const mod = parsedUrl.protocol === 'https:' ? https : require('http');
-    const req = mod.get(parsedUrl, { headers: headers || defaultDownloadHeaders }, (res) => {
+    const reqHeaders = Object.assign({}, headers || defaultDownloadHeaders);
+    if (startOffset > 0) reqHeaders.Range = 'bytes=' + startOffset + '-';
+    let settled = false;
+    let out = null;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      activeDownloads.delete(id);
+      try { req.destroy(); } catch (_) {}
+      try { if (out) out.destroy(); } catch (_) {}
+      reject(err);
+    };
+    const req = mod.get(parsedUrl, { headers: reqHeaders }, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
         res.resume();
         const next = new URL(res.headers.location, parsedUrl).toString();
-        return downloadOnce(next, destPart, id, redirects + 1, onProgress, headers, idleTimeoutMs).then(resolve, reject);
+        settled = true;
+        activeDownloads.delete(id);
+        return downloadOnce(next, destPart, id, redirects + 1, onProgress, headers, idleTimeoutMs, startOffset, knownTotal).then(resolve, reject);
       }
-      if (res.statusCode !== 200) {
+      if (res.statusCode === 416) {
         res.resume();
-        return reject(new Error('HTTP ' + res.statusCode));
+        return fail(new Error('HTTP 416'));
       }
-      const total = parseInt(res.headers['content-length'] || '0', 10);
-      let received = 0;
+      if (res.statusCode !== 200 && res.statusCode !== 206) {
+        res.resume();
+        return fail(new Error('HTTP ' + res.statusCode));
+      }
+      let offset = 0;
+      let total = knownTotal || 0;
+      if (res.statusCode === 206) {
+        offset = startOffset;
+        const cr = String(res.headers['content-range'] || '');
+        const mt = cr.match(/\/(\d+)\s*$/);
+        if (mt) total = parseInt(mt[1], 10) || total;
+        const mo = cr.match(/bytes\s+(\d+)-/i);
+        if (mo) offset = parseInt(mo[1], 10) || offset;
+        else total = total || (offset + (parseInt(res.headers['content-length'] || '0', 10) || 0));
+      } else {
+        // 服务器不支持 Range，只能从头覆盖写入
+        offset = 0;
+        total = parseInt(res.headers['content-length'] || '0', 10) || 0;
+      }
+      if (offset > 0 && knownTotal && offset !== startOffset) {
+        // Content-Range 起点与请求不一致，视为无法续传
+        res.resume();
+        return fail(new Error('服务器返回的续传区间不匹配'));
+      }
+      let received = offset;
       let lastTick = 0;
-      const out = fs.createWriteStream(destPart);
-      activeDownloads.set(id, { req, res, out });
+      out = fs.createWriteStream(destPart, { flags: res.statusCode === 206 ? 'a' : 'w' });
+      activeDownloads.set(id, { req, res, out, received, total });
       res.on('data', (chunk) => {
         received += chunk.length;
         const now = Date.now();
+        const act = activeDownloads.get(id);
+        if (act) { act.received = received; act.total = total; }
         if (now - lastTick > 150 || (total && received >= total)) {
           lastTick = now;
           onProgress({
             id, status: 'downloading', received, total,
+            resuming: offset > 0,
             percent: total ? Math.min(100, (received / total) * 100) : 0
           });
         }
@@ -475,15 +547,19 @@ function downloadOnce(url, destPart, id, redirects = 0, onProgress = sendDownloa
       res.pipe(out);
       out.on('finish', () => {
         out.close(() => {
+          if (settled) return;
+          if (!total) total = received;
+          if (total && received < total) return fail(new Error('下载连接提前结束（' + received + '/' + total + '）'));
+          settled = true;
           activeDownloads.delete(id);
           onProgress({ id, status: 'done', received, total, percent: 100 });
           resolve({ received, total });
         });
       });
-      res.on('error', (err) => { activeDownloads.delete(id); reject(err); });
-      out.on('error', (err) => { activeDownloads.delete(id); reject(err); });
+      res.on('error', (err) => fail(err));
+      out.on('error', (err) => fail(err));
     });
-    req.on('error', (err) => { activeDownloads.delete(id); reject(err); });
+    req.on('error', (err) => fail(err));
     req.setTimeout(idleTimeoutMs, () => req.destroy(new Error('连接超时')));
     activeDownloads.set(id, { req });
   });
@@ -496,33 +572,118 @@ ipcMain.handle('driver:download', async (event, opts) => {
   const fileName = filename || built.file;
   const dest = path.join(app.getPath('downloads'), fileName);
   const part = dest + '.part';
-  let lastErr = null;
-  for (const url of built.urls) {
-    try {
-      if (fs.existsSync(part)) fs.unlinkSync(part);
-      sendDownloadProgress({ id, status: 'connecting', received: 0, total: 0, percent: 0 });
-      await downloadOnce(url, part, id);
-      if (fs.existsSync(dest)) fs.unlinkSync(dest);
-      fs.renameSync(part, dest);
-      return { ok: true, path: dest, size: fs.statSync(dest).size };
-    } catch (e) {
-      lastErr = e;
-      try { if (fs.existsSync(part)) fs.unlinkSync(part); } catch (_) {}
+  const metaPath = driverPartMetaPath(part);
+  cancelledDriverDownloads.delete(id);
+
+  // 已下载完整的安装包直接复用，避免重下约 900MB 驱动
+  if (isValidDriverInstaller(dest)) {
+    const size = fs.statSync(dest).size;
+    sendDownloadProgress({ id, status: 'done', received: size, total: size, percent: 100, cached: true });
+    return { ok: true, path: dest, size, cached: true };
+  }
+  if (fs.existsSync(dest)) removeFileQuietly(dest);
+
+  let meta = readDriverPartMeta(part);
+  // 上次已经下完但尚未改名的情况
+  if (fs.existsSync(part)) {
+    const partSize = fs.statSync(part).size;
+    if (meta.total && partSize === meta.total && isValidDriverInstaller(part)) {
+      try { fs.renameSync(part, dest); } catch (_) {}
+      removeFileQuietly(metaPath);
+      if (isValidDriverInstaller(dest)) {
+        const size = fs.statSync(dest).size;
+        sendDownloadProgress({ id, status: 'done', received: size, total: size, percent: 100, cached: true });
+        return { ok: true, path: dest, size, cached: true };
+      }
+    }
+    if (meta.total && partSize > meta.total) {
+      removeFileQuietly(part); removeFileQuietly(metaPath); meta = { total: 0, url: '', updatedAt: 0 };
     }
   }
-  sendDownloadProgress({ id, status: 'error', error: String(lastErr && lastErr.message || lastErr) });
-  return { ok: false, error: '下载失败：' + (lastErr && lastErr.message || '未知错误') + '，可在官网手动下载' };
+
+  let lastErr = null;
+  for (const url of built.urls) {
+    if (cancelledDriverDownloads.has(id)) break;
+    let existing = fs.existsSync(part) ? fs.statSync(part).size : 0;
+    if (meta.total && existing === meta.total && existing > 0) {
+      try { if (fs.existsSync(dest)) fs.unlinkSync(dest); } catch (_) {}
+      try { fs.renameSync(part, dest); } catch (_) {}
+      if (isValidDriverInstaller(dest)) {
+        removeFileQuietly(metaPath);
+        const size = fs.statSync(dest).size;
+        sendDownloadProgress({ id, status: 'done', received: size, total: size, percent: 100, cached: true });
+        return { ok: true, path: dest, size, cached: true };
+      }
+    }
+    let metaLastWrite = 0;
+    const onProg = (p) => {
+      sendDownloadProgress(p);
+      if (p.total && (p.total !== meta.total || Date.now() - metaLastWrite > 1200)) {
+        meta = { total: p.total, url, updatedAt: Date.now() };
+        writeDriverPartMeta(part, meta);
+        metaLastWrite = Date.now();
+      }
+    };
+    try {
+      sendDownloadProgress({
+        id, status: 'connecting', received: existing, total: meta.total || 0,
+        resuming: existing > 0,
+        percent: meta.total ? Math.min(99, (existing / meta.total) * 100) : 0
+      });
+      const result = await downloadOnce(url, part, id, 0, onProg, null, 45000, existing, meta.total || 0);
+      if (!result.total || result.received < 50 * 1024 * 1024) throw new Error('安装包大小异常，可能下载不完整');
+      try {
+        if (fs.existsSync(dest)) fs.unlinkSync(dest);
+        fs.renameSync(part, dest);
+        removeFileQuietly(metaPath);
+        return { ok: true, path: dest, size: fs.statSync(dest).size, resumedFrom: existing };
+      } catch (renameErr) {
+        lastErr = renameErr;
+        break;
+      }
+    } catch (e) {
+      lastErr = e;
+      if (cancelledDriverDownloads.has(id)) break;
+      // HTTP 416 说明本地分段与远端不一致，清掉分段后换源从头下载
+      if (/HTTP 416/.test(String(e && e.message))) {
+        removeFileQuietly(part); removeFileQuietly(metaPath); meta = { total: 0, url: '', updatedAt: 0 };
+      }
+      // 其它错误保留 .part 与 meta，下一次点击可断点续传
+    }
+  }
+  if (cancelledDriverDownloads.has(id)) {
+    const received = fs.existsSync(part) ? fs.statSync(part).size : 0;
+    const total = readDriverPartMeta(part).total || meta.total || 0;
+    cancelledDriverDownloads.delete(id);
+    sendDownloadProgress({ id, status: 'cancelled', received, total, percent: total ? Math.min(99, received / total * 100) : 0, canResume: received > 0 });
+    return { ok: false, cancelled: true, error: '已暂停下载', canResume: received > 0, received, total };
+  }
+  const receivedLeft = fs.existsSync(part) ? fs.statSync(part).size : 0;
+  const totalLeft = readDriverPartMeta(part).total || meta.total || 0;
+  const errText = String(lastErr && lastErr.message || lastErr || '未知错误');
+  sendDownloadProgress({ id, status: 'error', error: errText, received: receivedLeft, total: totalLeft, percent: totalLeft ? Math.min(99, receivedLeft / totalLeft * 100) : 0, canResume: receivedLeft > 0 });
+  return {
+    ok: false,
+    error: '下载失败：' + errText + (receivedLeft > 0 ? '。已保留 ' + Math.round(receivedLeft / 1024 / 1024) + ' MB 已下载内容，再次点击可从断点继续' : '，可在官网手动下载'),
+    canResume: receivedLeft > 0, received: receivedLeft, total: totalLeft
+  };
 });
 
 ipcMain.handle('driver:cancel', async (event, id) => {
   const d = activeDownloads.get(id);
+  cancelledDriverDownloads.add(id);
+  let received = 0, total = 0;
   if (d) {
-    try { if (d.req) d.req.destroy(new Error('已取消')); } catch (_) {}
+    received = d.received || 0;
+    total = d.total || 0;
     try { if (d.out) d.out.destroy(); } catch (_) {}
+    try { if (d.req) d.req.destroy(new Error('已暂停下载')); } catch (_) {}
     activeDownloads.delete(id);
+    sendDownloadProgress({ id, status: 'cancelled', received, total, percent: total ? Math.min(99, received / total * 100) : 0, canResume: true });
+  } else {
+    sendDownloadProgress({ id, status: 'cancelled', received: 0, total: 0, percent: 0, canResume: false });
   }
-  sendDownloadProgress({ id, status: 'cancelled' });
-  return { ok: true };
+  return { ok: true, received, total };
 });
 
 ipcMain.handle('driver:pickInstaller', async () => {
@@ -551,8 +712,105 @@ function newestDownloadedDriver() {
 // 后台自动清洁安装（进度回传 + 静默安装，无需逐项点击）
 // ---------------------------------------------------------------------------
 let cleanInstallState = null;
+function cleanInstallCheckpointPath() {
+  return path.join(app.getPath('userData'), 'clean-install-checkpoint.json');
+}
+function clearCleanInstallCheckpoint() {
+  try { removeFileQuietly(cleanInstallCheckpointPath()); } catch (_) {}
+}
+// 清理 3 天前遗留的清洁安装临时目录（仅限本应用 %TEMP%\qingyue-clean-install 下的子目录）
+function cleanupOldCleanInstallTemp() {
+  try {
+    const root = path.resolve(app.getPath('temp'), 'qingyue-clean-install');
+    if (!root || !fs.existsSync(root)) return;
+    const keep = new Set();
+    if (cleanInstallState && cleanInstallState.tempDir) keep.add(path.resolve(cleanInstallState.tempDir));
+    const cp = loadCleanInstallCheckpoint();
+    if (cp && cp.tempDir) keep.add(path.resolve(cp.tempDir));
+    const cutoff = Date.now() - 3 * 24 * 3600 * 1000;
+    for (const ent of fs.readdirSync(root, { withFileTypes: true })) {
+      if (!ent.isDirectory()) continue;
+      const full = path.resolve(root, ent.name);
+      if (path.dirname(full) !== root) continue;
+      if (keep.has(full)) continue;
+      let st;
+      try { st = fs.statSync(full); } catch (_) { continue; }
+      if (st.mtimeMs < cutoff) { try { fs.rmSync(full, { recursive: true, force: true }); } catch (_) {} }
+    }
+  } catch (_) {}
+}
+function saveCleanInstallCheckpoint(state) {
+  if (!state || !state.installer) return;
+  try {
+    const cpPath = cleanInstallCheckpointPath();
+    fs.mkdirSync(path.dirname(cpPath), { recursive: true });
+    fs.writeFileSync(cpPath, JSON.stringify({
+      id: state.id,
+      installer: state.installer,
+      installerName: state.installerName || path.basename(state.installer),
+      startedAt: state.startedAt || Date.now(),
+      status: state.status === 'paused' ? 'paused' : (state.status === 'running' ? 'running' : 'error'),
+      stage: state.stage || 'error',
+      percent: Math.max(0, Math.min(99, Math.round(state.percent || 0))),
+      message: state.message || '',
+      exitCode: state.exitCode == null ? null : state.exitCode,
+      error: state.error || '',
+      tempDir: state.tempDir || '',
+      resumeFrom: Math.max(0, Math.min(99, Math.round(state.resumeFrom || state.percent || 0))),
+      updatedAt: Date.now()
+    }, null, 2), 'utf8');
+  } catch (_) {}
+}
+function loadCleanInstallCheckpoint() {
+  try {
+    const cpPath = cleanInstallCheckpointPath();
+    if (!fs.existsSync(cpPath)) return null;
+    const raw = JSON.parse(fs.readFileSync(cpPath, 'utf8').replace(/^\uFEFF/, ''));
+    if (!raw || typeof raw !== 'object') { clearCleanInstallCheckpoint(); return null; }
+    return raw;
+  } catch (_) { return null; }
+}
+function stateFromCheckpoint(cp) {
+  if (!cp || !cp.installer) return null;
+  if (!fs.existsSync(cp.installer)) { clearCleanInstallCheckpoint(); return null; }
+  const pct = Math.max(1, Math.min(99, Number(cp.percent) || 0));
+  const wasPaused = cp.status === 'paused';
+  const msg = wasPaused
+    ? (cp.message || `安装已暂停在 ${Math.round(pct)}%，安装包与进度已保留，点击「继续安装」直接接着安装，不会重新下载。`)
+    : (cp.status === 'running'
+      ? `上次安装意外中断在 ${Math.round(pct)}%，安装包与进度已保留，点击「继续安装」直接接着安装，不会重新下载。`
+      : (cp.message || `上次安装未完成（停在 ${Math.round(pct)}%），安装包与进度已保留，点击「继续安装」直接接着安装，不会重新下载。`));
+  return {
+    id: cp.id || ('ci-' + Date.now()),
+    installer: cp.installer,
+    installerName: cp.installerName || path.basename(cp.installer),
+    startedAt: cp.startedAt || Date.now(),
+    elevatedAt: 0,
+    wrapperPid: null,
+    status: wasPaused ? 'paused' : 'error',
+    stage: wasPaused ? 'paused' : 'error',
+    percent: pct,
+    message: msg,
+    exitCode: cp.exitCode == null ? null : cp.exitCode,
+    error: wasPaused ? '' : (cp.error || msg),
+    needsReboot: false,
+    tempDir: cp.tempDir || '',
+    resumeFrom: pct,
+    timer: null,
+    _finished: true,
+    _fromCheckpoint: true
+  };
+}
+function getCurrentInstallState() {
+  if (cleanInstallState) return cleanInstallState;
+  const cp = loadCleanInstallCheckpoint();
+  const st = stateFromCheckpoint(cp);
+  if (st) cleanInstallState = st;
+  return cleanInstallState;
+}
 function cleanInstallPublic(state) {
   if (!state) return null;
+  const installerOk = !!(state.installer && fs.existsSync(state.installer));
   return {
     id: state.id,
     status: state.status,
@@ -564,7 +822,10 @@ function cleanInstallPublic(state) {
     exitCode: state.exitCode == null ? null : state.exitCode,
     error: state.error || '',
     needsReboot: !!state.needsReboot,
-    logDir: state.tempDir || ''
+    logDir: state.tempDir || '',
+    canResume: installerOk,
+    paused: state.status === 'paused',
+    resumeFrom: Math.max(0, Math.min(100, Math.round(state.resumeFrom || 0)))
   };
 }
 function sendCleanInstallProgress(state) {
@@ -579,6 +840,18 @@ function publishCleanInstall(state, status, stage, percent, message, extra) {
   state.percent = percent;
   state.message = message;
   if (extra) Object.assign(state, extra);
+  if (status === 'error' || status === 'paused') {
+    state.resumeFrom = Math.max(0, Math.min(95, Math.round(state.percent || state.resumeFrom || 0)));
+    saveCleanInstallCheckpoint(state);
+  } else if (status === 'done' || status === 'cancelled') {
+    clearCleanInstallCheckpoint();
+  } else if (status === 'running') {
+    const now = Date.now();
+    if (!state._lastCheckpointAt || now - state._lastCheckpointAt > 1200) {
+      state._lastCheckpointAt = now;
+      saveCleanInstallCheckpoint(state);
+    }
+  }
   sendCleanInstallProgress(state);
 }
 
@@ -634,7 +907,9 @@ try {
 `;
 }
 
-function beginCleanInstallJob(installer) {
+function beginCleanInstallJob(installer, opts) {
+  const resumeFrom = opts && Number(opts.resumeFrom) ? Math.max(0, Math.min(95, Math.round(Number(opts.resumeFrom)))) : 0;
+  clearCleanInstallCheckpoint();
   const id = 'ci-' + Date.now();
   const tmpDir = path.join(app.getPath('temp'), 'qingyue-clean-install', id);
   fs.mkdirSync(tmpDir, { recursive: true });
@@ -653,9 +928,11 @@ function beginCleanInstallJob(installer) {
     elevatedAt: 0,
     wrapperPid: null,
     status: 'running',
-    stage: 'prepare',
-    percent: 3,
-    message: '正在准备清洁安装环境…',
+    stage: resumeFrom > 0 ? 'install' : 'prepare',
+    percent: resumeFrom > 0 ? resumeFrom : 3,
+    message: resumeFrom > 0
+      ? `正在继续安装（从 ${resumeFrom}% 接着安装，复用已下载安装包，不会重新下载）…`
+      : '正在准备清洁安装环境…',
     exitCode: null,
     error: '',
     tempDir: tmpDir,
@@ -663,7 +940,9 @@ function beginCleanInstallJob(installer) {
     pidFile,
     resultFile,
     logFile,
+    resumeFrom,
     timer: null,
+    _lastCheckpointAt: 0,
     _finished: false
   };
   cleanInstallState = state;
@@ -682,8 +961,9 @@ function finishCleanInstallFromResult(state) {
   state._finished = true;
   if (state.timer) { clearInterval(state.timer); state.timer = null; }
   if (!result.ok) {
-    const msg = '清洁安装失败：' + (result.error || '安装脚本异常退出');
-    publishCleanInstall(state, 'error', 'error', Math.min(state.percent || 0, 90), msg, { error: result.error || msg });
+    const keepPct = Math.max(1, Math.min(99, Math.round(state.percent || 0)));
+    const msg = `清洁安装未完成：${result.error || '安装脚本异常退出'}。已保留当前进度 ${keepPct}% 与本地安装包，点击「继续安装」将复用安装包继续安装，不会重新下载。`;
+    publishCleanInstall(state, 'error', 'error', keepPct, msg, { error: msg, needsReboot: false, resumeFrom: keepPct });
     return;
   }
   const code = Number(result.exitCode);
@@ -701,6 +981,7 @@ function finishCleanInstallFromResult(state) {
     publishCleanInstall(state, 'cancelled', 'cancelled', Math.min(state.percent || 0, 90),
       '安装已被取消（退出码 1223）。', { exitCode: code, error: '已取消安装' });
   } else {
+    const keepPct = Math.max(1, Math.min(99, Math.round(state.percent || 0)));
     const hints = {
       2: '安装程序未找到兼容的显卡或系统（笔记本请确认下载的是 notebook 版驱动），也可能该版本已经安装。',
       3: '安装程序检测到硬件或系统不兼容，或当前环境不满足安装条件。',
@@ -713,9 +994,9 @@ function finishCleanInstallFromResult(state) {
       1625: '安装被系统策略阻止。'
     };
     const hint = hints[code] || '安装程序没有正常完成，请先重启电脑；如果仍然失败，可使用“启动 DDU 彻底卸载”清理后再安装。';
-    const msg = `清洁安装未完成（退出码 ${code}）：${hint}`;
-    publishCleanInstall(state, 'error', 'error', Math.min(state.percent || 0, 90), msg,
-      { exitCode: code, error: msg, needsReboot: false });
+    const msg = `清洁安装未完成（退出码 ${code}）：${hint} 已保留当前进度 ${keepPct}% 与本地安装包，无需重新下载；可点击「继续安装」直接接着安装，或点「暂停安装」先保留任务。`;
+    publishCleanInstall(state, 'error', 'error', keepPct, msg,
+      { exitCode: code, error: msg, needsReboot: false, resumeFrom: keepPct });
   }
 }
 
@@ -730,24 +1011,33 @@ function monitorCleanInstall(state) {
     if (totalSec > 35 * 60) {
       state._finished = true;
       if (state.timer) { clearInterval(state.timer); state.timer = null; }
-      publishCleanInstall(state, 'error', 'error', 90,
-        '安装耗时超过 35 分钟，任务仍未返回。请检查桌面上是否有 NVIDIA 安装窗口需要处理，或重启电脑后再试。',
-        { error: '安装超时' });
+      const keepPct = Math.max(1, Math.min(99, Math.round(state.percent || 0)));
+      publishCleanInstall(state, 'error', 'error', keepPct,
+        `安装耗时超过 35 分钟，任务仍未返回（进度保留在 ${keepPct}%）。请检查桌面上是否有 NVIDIA 安装窗口需要处理，或点击「继续安装」/重启电脑后再试。`,
+        { error: '安装超时', resumeFrom: keepPct });
       return;
     }
     const ready = state.elevatedAt ? (Date.now() - state.elevatedAt) / 1000 : 0;
-    let stage, percent, message;
+    const resumeFrom = state.resumeFrom || 0;
+    let stage, syncPercent, message;
     if (ready < 1.5) {
-      stage = 'extract'; percent = 12; message = '已获得管理员权限，正在解压 NVIDIA 驱动安装包…';
+      stage = 'extract'; syncPercent = 12; message = '正在解压 NVIDIA 驱动安装包…';
     } else if (ready < 4) {
-      stage = 'extract'; percent = 12 + ((ready - 1.5) / 2.5) * 9; message = '已获得管理员权限，正在解压 NVIDIA 驱动安装包…';
+      stage = 'extract'; syncPercent = 12 + ((ready - 1.5) / 2.5) * 9; message = '正在解压 NVIDIA 驱动安装包…';
     } else if (ready < 32) {
-      stage = 'clean'; percent = 21 + Math.min(1, (ready - 4) / 28) * 21; message = '正在清理旧驱动配置与残留设置…';
+      stage = 'clean'; syncPercent = 21 + Math.min(1, (ready - 4) / 28) * 21; message = '正在清理旧驱动配置与残留设置…';
     } else if (ready < 95) {
-      stage = 'install'; percent = 42 + Math.min(1, (ready - 32) / 63) * 38; message = '正在自动安装显卡驱动与组件，全程无需点击…';
+      stage = 'install'; syncPercent = 42 + Math.min(1, (ready - 32) / 63) * 38; message = '正在自动安装显卡驱动与组件，全程无需点击…';
     } else {
-      stage = 'install'; percent = 80 + Math.min(0.92, 1 - Math.exp(-(ready - 95) / 80)) * 10;
+      stage = 'install'; syncPercent = 80 + Math.min(0.92, 1 - Math.exp(-(ready - 95) / 80)) * 10;
       message = '正在写入驱动文件并完成组件配置，请稍候…';
+    }
+    let percent = syncPercent;
+    if (resumeFrom > 0) {
+      // 继续安装时从上次保留的百分比接着走，进度不会再回到 0
+      const norm = Math.max(0, Math.min(1, (syncPercent - 12) / 78));
+      percent = resumeFrom + norm * (99 - resumeFrom);
+      message = `正在继续安装（从 ${Math.round(resumeFrom)}% 接着安装，已复用本地安装包，不会重新下载）…` + message;
     }
     publishCleanInstall(state, 'running', stage, percent, message);
   };
@@ -755,10 +1045,27 @@ function monitorCleanInstall(state) {
   tick();
 }
 
-ipcMain.handle('driver:getInstallState', async () => ({
-  ok: true,
-  state: cleanInstallState ? cleanInstallPublic(cleanInstallState) : null
-}));
+async function launchCleanInstallElevated(state) {
+  const ps1Esc = state.scriptPath.replace(/'/g, "''");
+  const ps = `
+$ErrorActionPreference = 'Stop'
+$p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File','"${ps1Esc}"') -Verb RunAs -WindowStyle Hidden -PassThru
+[PSCustomObject]@{ ok = $true; pid = $p.Id } | ConvertTo-Json -Compress
+`;
+  const res = await runPS(ps, 300000);
+  const parsed = parseJsonOutput(res, null);
+  if (!parsed || !parsed.ok) {
+    const raw = ((res && (res.stderr || res.stdout)) || '').trim();
+    const cancelled = /cancel|取消|拒绝|denied|1223/i.test(raw);
+    return { ok: false, cancelled, error: cancelled ? '已取消管理员授权，未开始安装' : ('启动后台安装失败：' + (raw || '未知错误')) };
+  }
+  return { ok: true, pid: parsed.pid };
+}
+
+ipcMain.handle('driver:getInstallState', async () => {
+  const st = getCurrentInstallState();
+  return { ok: true, state: st ? cleanInstallPublic(st) : null };
+});
 
 ipcMain.handle('driver:cleanInstall', async (event, opts) => {
   if (cleanInstallState && cleanInstallState.status === 'running') {
@@ -792,37 +1099,95 @@ Get-CimInstance Win32_VideoController | Where-Object { $_.Name -match 'NVIDIA|AM
 
   let state;
   try {
-    state = beginCleanInstallJob(installer);
+    state = beginCleanInstallJob(installer, null);
   } catch (e) {
     return { ok: false, error: '准备后台安装任务失败：' + ((e && e.message) || e) };
   }
   publishCleanInstall(state, 'running', 'elevate', 8, '等待管理员授权：请在弹出的 UAC 窗口点击“是”，授权后全程自动安装…');
 
-  const ps1Esc = state.scriptPath.replace(/'/g, "''");
-  const ps = `
-$ErrorActionPreference = 'Stop'
-$p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File','"${ps1Esc}"') -Verb RunAs -WindowStyle Hidden -PassThru
-[PSCustomObject]@{ ok = $true; pid = $p.Id } | ConvertTo-Json -Compress
-`;
-  const res = await runPS(ps, 300000);
-  const parsed = parseJsonOutput(res, null);
-  if (!parsed || !parsed.ok) {
-    const raw = ((res && (res.stderr || res.stdout)) || '').trim();
-    const cancelled = /cancel|取消|拒绝|denied|1223/i.test(raw);
-    const errMsg = cancelled ? '已取消管理员授权，未开始安装' : ('启动后台安装失败：' + (raw || '未知错误'));
-    if (cleanInstallState === state) {
-      state._finished = true;
-      if (state.timer) { clearInterval(state.timer); state.timer = null; }
-      publishCleanInstall(state, cancelled ? 'cancelled' : 'error', cancelled ? 'cancelled' : 'error', 0, errMsg, { error: errMsg });
-    }
-    return { ok: false, cancelled, error: errMsg };
-  }
+  const launched = await launchCleanInstallElevated(state);
   if (cleanInstallState !== state) return { ok: false, error: '安装任务已失效，请重试' };
-  state.wrapperPid = parsed.pid;
+  if (!launched.ok) {
+    state._finished = true;
+    if (state.timer) { clearInterval(state.timer); state.timer = null; }
+    publishCleanInstall(state, launched.cancelled ? 'cancelled' : 'error', launched.cancelled ? 'cancelled' : 'error', 0,
+      launched.error, { error: launched.cancelled ? '已取消安装' : launched.error });
+    return { ok: false, cancelled: launched.cancelled, error: launched.error };
+  }
+  state.wrapperPid = launched.pid;
   state.elevatedAt = Date.now();
   publishCleanInstall(state, 'running', 'extract', 12, '已获得管理员权限，正在解压 NVIDIA 驱动安装包…');
   monitorCleanInstall(state);
   return { ok: true, started: true, id: state.id, path: installer };
+});
+
+// 安装失败/中断后暂停任务：保留本地安装包与进度检查点
+ipcMain.handle('driver:pauseInstall', async () => {
+  const st = getCurrentInstallState();
+  if (!st) return { ok: false, error: '没有可暂停的安装任务' };
+  if (st.status === 'running') return { ok: false, error: '安装任务正在运行中；如果安装失败或中断，可在这里暂停并保留进度。' };
+  if (st.status === 'done' || st.status === 'cancelled') return { ok: false, error: '当前任务已结束，没有可暂停的任务。' };
+  if (st.status === 'paused') return { ok: true, state: cleanInstallPublic(st) };
+  if (!st.installer || !fs.existsSync(st.installer)) return { ok: false, error: '安装包已被移动或删除，无法保留任务，请重新下载安装包。' };
+  st.status = 'paused';
+  st.stage = 'paused';
+  st.resumeFrom = Math.max(1, Math.min(95, Math.round(st.percent || st.resumeFrom || 1)));
+  st.error = '';
+  st.message = `安装已暂停在 ${Math.round(st.percent || st.resumeFrom)}%，安装包与进度已保留，点击「继续安装」直接接着安装，不会重新下载。`;
+  saveCleanInstallCheckpoint(st);
+  sendCleanInstallProgress(st);
+  return { ok: true, state: cleanInstallPublic(st) };
+});
+
+// 继续安装：复用 Downloads 里的本地安装包重新拉起静默安装，不重新下载；进度从检查点接着显示
+ipcMain.handle('driver:resumeInstall', async () => {
+  const prev = getCurrentInstallState();
+  if (!prev) return { ok: false, error: '没有可继续的安装任务' };
+  if (prev.status === 'running') return { ok: false, error: '安装正在进行中，请等待完成或失败后再继续。' };
+  if (prev.status === 'done' || prev.status === 'cancelled') return { ok: false, error: '当前任务已结束，无需继续。' };
+  if (!prev.installer || !fs.existsSync(prev.installer)) {
+    return { ok: false, error: '原安装包已被移动或删除，请重新下载或重新选择安装包。' };
+  }
+  const resumeFrom = Math.max(1, Math.min(95, Math.round(prev.resumeFrom || prev.percent || 1)));
+  if (prev.timer) { clearInterval(prev.timer); prev.timer = null; }
+  let state;
+  try {
+    state = beginCleanInstallJob(prev.installer, { resumeFrom });
+  } catch (e) {
+    return { ok: false, error: '准备继续安装任务失败：' + ((e && e.message) || e) };
+  }
+  publishCleanInstall(state, 'running', 'elevate', resumeFrom,
+    `正在继续安装（从 ${resumeFrom}% 接着安装，已复用本地安装包，不会重新下载）…等待管理员授权：请在弹出的 UAC 窗口点击“是”。`);
+  const launched = await launchCleanInstallElevated(state);
+  if (cleanInstallState !== state) return { ok: false, error: '安装任务状态已变化，请稍后重试' };
+  if (!launched.ok) {
+    state._finished = true;
+    if (state.timer) { clearInterval(state.timer); state.timer = null; }
+    if (launched.cancelled) {
+      const msg = `已取消管理员授权，进度仍保留在 ${resumeFrom}%，可再次点击「继续安装」。`;
+      publishCleanInstall(state, 'paused', 'paused', resumeFrom, msg, { error: '', resumeFrom });
+      return { ok: false, cancelled: true, error: msg, state: cleanInstallPublic(state) };
+    }
+    const msg = launched.error || '继续安装失败';
+    publishCleanInstall(state, 'error', 'error', resumeFrom,
+      `${msg}。进度仍保留在 ${resumeFrom}%，可再次点击「继续安装」。`, { error: msg, resumeFrom });
+    return { ok: false, error: msg, state: cleanInstallPublic(state) };
+  }
+  state.wrapperPid = launched.pid;
+  state.elevatedAt = Date.now();
+  publishCleanInstall(state, 'running', 'extract', Math.max(resumeFrom, 12), '已获得管理员权限，正在继续安装（复用本地安装包，不会重新下载）…');
+  monitorCleanInstall(state);
+  return { ok: true, started: true, id: state.id, path: state.installer, resumedFrom: resumeFrom };
+});
+
+// 放弃暂停/失败的任务：只清检查点，不删除已下载的安装包
+ipcMain.handle('driver:discardInstall', async () => {
+  const st = getCurrentInstallState();
+  if (st && st.status === 'running') return { ok: false, error: '安装正在进行中，请等待完成后再操作。' };
+  if (st && st.timer) { clearInterval(st.timer); st.timer = null; }
+  cleanInstallState = null;
+  clearCleanInstallCheckpoint();
+  return { ok: true };
 });
 
 ipcMain.handle('tools:launchDdu', async () => {

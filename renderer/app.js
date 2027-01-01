@@ -360,35 +360,55 @@
     area.style.display = 'block';
     area.classList.toggle('done', p.status === 'done');
     area.classList.toggle('error', p.status === 'error' || p.status === 'cancelled');
+    area.classList.toggle('paused', p.status === 'paused');
     area.classList.toggle('cancelled', p.status === 'cancelled');
     const status = p.status || 'running';
-    const title = status === 'done' ? '清洁安装完成' : (status === 'cancelled' ? '已取消清洁安装' : (status === 'error' ? '清洁安装未完成' : '正在后台自动清洁安装'));
+    const title = status === 'done' ? '清洁安装完成'
+      : (status === 'paused' ? '安装已暂停'
+        : (status === 'cancelled' ? '已取消清洁安装' : (status === 'error' ? '清洁安装未完成' : '正在后台自动清洁安装')));
     $('#ciTitle').textContent = title;
     const pct = Math.max(0, Math.min(100, Number(p.percent) || 0));
     $('#ciPercent').textContent = Math.round(pct) + '%';
     $('#ciFill').style.width = pct + '%';
     $('#ciMessage').textContent = p.message || '正在处理…';
     const stepIdx = CLEAN_STEP_ORDER[p.stage];
+    const resumeFrom = Number(p.resumeFrom) || 0;
+    const effStep = stepIdx != null ? stepIdx : (resumeFrom >= 42 ? 2 : (resumeFrom >= 21 ? 1 : 0));
     const order = ['prepare', 'clean', 'install', 'finish'];
-    const activeOrder = (status === 'running' && stepIdx != null) ? stepIdx : -1;
+    const activeOrder = (status === 'running' && effStep != null) ? effStep : -1;
     $('#ciSteps').querySelectorAll('.ci-step').forEach((el) => {
       const idx = order.indexOf(el.dataset.step);
       let cls = 'ci-step';
       if (status === 'done') cls += ' done';
       else if (idx < activeOrder) cls += ' done';
       else if (idx === activeOrder) cls += ' active';
-      else if ((status === 'error' || status === 'cancelled') && idx === stepIdx) cls += ' active';
+      else if ((status === 'error' || status === 'cancelled' || status === 'paused') && idx === effStep) cls += ' active';
       el.className = cls;
     });
+    const canResume = p.canResume === true;
+    const showActions = canResume && (status === 'error' || status === 'paused');
     const note = $('#ciNote');
     if (status === 'done') note.textContent = p.needsReboot
       ? '驱动已安装成功，现在重启电脑即可生效；重启后回到这里点击“重新检测”确认驱动版本。'
       : '建议现在重启电脑；重启后回到这里点击“重新检测”确认驱动版本。';
     else if (status === 'cancelled') note.textContent = '未开始安装。可以重新点击“下载并清洁安装”或“选择本地安装包”再试。';
-    else if (status === 'error') note.textContent = (p.logDir ? '诊断日志：' + p.logDir + '；' : '') + '可以重启电脑后重试，或用下方“启动 DDU 彻底卸载”清理残留后再安装。';
+    else if (status === 'paused') note.textContent = `已暂停在 ${Math.round(resumeFrom || pct)}%，安装包与进度都已保留。点击“继续安装”将直接接着安装，不会重新下载。`;
+    else if (status === 'error') note.textContent = canResume
+      ? '安装包与断点已保存在本机，关闭软件后再次打开也可继续安装。' + (p.logDir ? '诊断日志：' + p.logDir : '')
+      : ((p.logDir ? '诊断日志：' + p.logDir + '；' : '') + '可以重启电脑后重试，或用下方“启动 DDU 彻底卸载”清理残留后再安装。');
     else note.textContent = '全程后台自动完成，无需点击安装向导；安装结束后请重启电脑。';
     const spinner = $('#ciSpinner');
-    if (spinner) spinner.style.display = status === 'done' ? 'none' : 'inline-block';
+    if (spinner) spinner.style.display = status === 'running' ? 'inline-block' : 'none';
+    const actions = $('#ciActions');
+    if (actions) {
+      actions.style.display = showActions ? 'flex' : 'none';
+      const resumeBtn = $('#btnResumeInstall');
+      const pauseBtn = $('#btnPauseInstall');
+      const dropBtn = $('#btnDropInstall');
+      if (resumeBtn) { resumeBtn.style.display = showActions ? 'inline-flex' : 'none'; resumeBtn.disabled = !!state.cleanInstall.busy; }
+      if (pauseBtn) { pauseBtn.style.display = (status === 'error' && canResume) ? 'inline-flex' : 'none'; pauseBtn.disabled = !!state.cleanInstall.busy; }
+      if (dropBtn) { dropBtn.style.display = showActions ? 'inline-flex' : 'none'; dropBtn.disabled = !!state.cleanInstall.busy; }
+    }
   }
 
   function applyCleanInstallState(p) {
@@ -402,17 +422,33 @@
   api.onDownloadProgress((p) => {
     if (!p || p.id !== state.download.id) return;
     if (p.status === 'connecting') {
-      setDownloadUI(true, '正在连接 NVIDIA 下载服务器…', 0);
+      if (p.resuming && p.received > 0) {
+        const total = p.total ? ' / ' + fmtBytes(p.total) : '';
+        setDownloadUI(true, `发现未完成的下载 · 正在续传 ${state.download.version} 驱动（已下载 ${fmtBytes(p.received)}${total}）…`, p.percent || 0);
+      } else {
+        setDownloadUI(true, '正在连接 NVIDIA 下载服务器…', 0);
+      }
     } else if (p.status === 'downloading') {
       const recv = p.received ? fmtBytes(p.received) : '';
       const total = p.total ? ' / ' + fmtBytes(p.total) : '';
-      setDownloadUI(true, `正在下载 ${state.download.version} 驱动${recv ? ' · ' + recv + total : ''}`, p.percent || 0);
+      const verb = p.resuming ? '正在续传' : '正在下载';
+      setDownloadUI(true, `${verb} ${state.download.version} 驱动${recv ? ' · ' + recv + total : ''}`, p.percent || 0);
     } else if (p.status === 'done') {
-      setDownloadUI(true, '下载完成，正在校验…', 100);
+      setDownloadUI(true, p.cached ? '检测到已下载的完整安装包，已跳过下载，正在校验…' : '下载完成，正在校验…', 100);
     } else if (p.status === 'cancelled') {
-      setDownloadUI(true, '已取消下载', 0);
+      if (p.received > 0) {
+        const total = p.total ? ' / ' + fmtBytes(p.total) : '';
+        setDownloadUI(true, `已暂停下载 · 已保留 ${fmtBytes(p.received)}${total}，再次点击将从断点继续`, p.percent || 0);
+      } else {
+        setDownloadUI(true, '已暂停下载', p.percent || 0);
+      }
     } else if (p.status === 'error') {
-      setDownloadUI(true, '下载失败：' + (p.error || '网络错误'), 0);
+      if (p.canResume && p.received > 0) {
+        const total = p.total ? ' / ' + fmtBytes(p.total) : '';
+        setDownloadUI(true, `下载中断 · 已保留 ${fmtBytes(p.received)}${total}，再次点击将从断点继续`, p.percent || 0);
+      } else {
+        setDownloadUI(true, '下载失败：' + (p.error || '网络错误'), 0);
+      }
     }
   });
 
@@ -432,10 +468,20 @@
     state.download.path = null;
     setDownloadBusy(true);
     setDownloadUI(true, `正在连接 NVIDIA 下载服务器（${version}）…`, 0);
-    const res = await api.downloadDriver({ id, version, laptop: isLaptopForSelected() });
+    let res;
+    try {
+      res = await api.downloadDriver({ id, version, laptop: isLaptopForSelected() });
+    } catch (err) {
+      res = { ok: false, error: (err && err.message) || '驱动下载失败' };
+    }
     setDownloadBusy(false);
+    if (res && res.cancelled) {
+      // 用户主动暂停下载：进度由 cancelled 事件保留，不弹失败提示
+      return;
+    }
     if (!res || !res.ok) {
-      setDownloadUI(true, res && res.error ? res.error : '下载失败', 0);
+      const pct = res && res.total ? Math.min(99, (res.received || 0) / res.total * 100) : 0;
+      setDownloadUI(true, res && res.error ? res.error : '下载失败', pct);
       toast((res && res.error) || '驱动下载失败', 'error');
       openModal({
         icon: '!',
@@ -450,8 +496,16 @@
       return;
     }
     state.download.path = res.path;
-    setDownloadUI(true, `下载完成 · ${fmtBytes(res.size)} · 已保存到下载文件夹`, 100);
-    toast(`${version} 驱动下载完成`, 'success');
+    if (res.cached) {
+      setDownloadUI(true, `检测到已下载的完整安装包，已跳过下载 · ${fmtBytes(res.size)} · 已保存在下载文件夹`, 100);
+      toast(`${version} 安装包已存在，直接复用，无需重新下载`, 'success');
+    } else if (res.resumedFrom > 0) {
+      setDownloadUI(true, `断点续传完成 · ${fmtBytes(res.size)} · 已保存到下载文件夹`, 100);
+      toast(`${version} 驱动续传完成`, 'success');
+    } else {
+      setDownloadUI(true, `下载完成 · ${fmtBytes(res.size)} · 已保存到下载文件夹`, 100);
+      toast(`${version} 驱动下载完成`, 'success');
+    }
     if (mode === 'install') {
       await runCleanInstall(res.path);
     }
@@ -493,7 +547,10 @@
     if (!res || !res.ok) {
       const cancelled = !!(res && res.cancelled);
       const msg = cancelled ? '已取消管理员授权，未开始安装' : ((res && res.error) || '启动清洁安装失败');
-      applyCleanInstallState({ status: cancelled ? 'cancelled' : 'error', stage: 'error', percent: 0, message: msg });
+      const cur = state.cleanInstall.last;
+      if (!cur || cur.status === 'running' || cur.status === 'paused' || cur.status === 'done') {
+        applyCleanInstallState({ status: cancelled ? 'cancelled' : 'error', stage: 'error', percent: 0, message: msg, canResume: false });
+      }
       if (!cancelled) toast(msg, 'error');
       return;
     }
@@ -509,6 +566,55 @@
   $('#btnCancelDownload').addEventListener('click', async () => {
     if (state.download.id) await api.cancelDownload(state.download.id);
     setDownloadBusy(false);
+  });
+  $('#btnPauseInstall').addEventListener('click', async () => {
+    if (state.cleanInstall.busy) return;
+    let r;
+    try { r = await api.pauseInstall(); } catch (err) { r = { ok: false, error: (err && err.message) || '暂停失败' }; }
+    if (r && r.ok && r.state) {
+      applyCleanInstallState(r.state);
+      toast('已暂停，安装包和进度都已保留，可随时点击“继续安装”', 'success');
+    } else {
+      toast((r && r.error) || '暂停安装任务失败', 'error');
+    }
+  });
+  $('#btnResumeInstall').addEventListener('click', async () => {
+    if (state.cleanInstall.busy) return;
+    state.cleanInstall.busy = true;
+    refreshDriverButtons();
+    const cur = state.cleanInstall.last;
+    if (cur) renderCleanInstall(cur);
+    let res;
+    try { res = await api.resumeInstall(); } catch (err) { res = { ok: false, error: (err && err.message) || '继续安装失败' }; }
+    if (res && res.state) {
+      applyCleanInstallState(res.state);
+    } else if (res && res.ok) {
+      const from = res.resumedFrom || 0;
+      if (!state.cleanInstall.last || state.cleanInstall.last.status !== 'running') {
+        applyCleanInstallState({ status: 'running', stage: 'extract', percent: Math.max(12, from), message: `正在继续安装（从 ${from}% 接着安装，复用本地安装包，不会重新下载）…`, canResume: true, resumeFrom: from });
+      }
+      toast('已复用本地安装包继续安装，不会重新下载', 'success');
+      return;
+    }
+    if (!res || !res.ok) {
+      if (res && res.cancelled) toast(res.error || '已取消管理员授权，进度仍保留，可再次继续安装', 'info');
+      else toast((res && res.error) || '继续安装失败', 'error');
+    }
+  });
+  $('#btnDropInstall').addEventListener('click', async () => {
+    if (state.cleanInstall.busy) return;
+    let r;
+    try { r = await api.discardInstall(); } catch (err) { r = { ok: false, error: (err && err.message) || '操作失败' }; }
+    if (!r || !r.ok) {
+      toast((r && r.error) || '放弃任务失败', 'error');
+      return;
+    }
+    state.cleanInstall.last = null;
+    state.cleanInstall.busy = false;
+    refreshDriverButtons();
+    const area = $('#cleanInstallArea');
+    if (area) area.style.display = 'none';
+    toast('已放弃本次暂停任务，已下载的安装包仍保留在下载文件夹', 'success');
   });
   $('#btnPickInstaller').addEventListener('click', async () => {
     if (state.cleanInstall.busy) return;
@@ -1689,7 +1795,7 @@
   // ------------------------------------------------------------------
   // Settings modal (auto start / tray / update check)
   // ------------------------------------------------------------------
-  let currentAppVersion = '1.1.9';
+  let currentAppVersion = '1.2.0';
   const XIANYU_URL = 'https://m.tb.cn/h.QabSSf6?tk=fzLK6sPvrf1';
   const XIANYU_SHARE_TEXT = '【闲鱼】https://m.tb.cn/h.QabSSf6?tk=fzLK6sPvrf1 MF287 「我在闲鱼发布了【玩《三角洲行动》帧率不稳、1% Low 掉得厉害、画面发灰、】」\n点击链接直接打开';
 
